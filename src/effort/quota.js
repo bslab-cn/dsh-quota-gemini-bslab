@@ -140,7 +140,8 @@ export function readAgyPoolQuotaSummary(poolPath = DEFAULT_AGY_POOL_PATH, now = 
       }
     }
 
-    // 动态融合母舰实时存活池（退订下线的池不会出现在 quotas.json 中，自动隐身）
+    // 动态融合母舰实时存活池（退订下线的池不会出现在 quotas.json 中，自动隐身；
+    // 独立 Claude 与 Codex 直接替换反重力内带的同名家族，不再冗余显示反重力附带 Claude）
     const omniPools = resolvedOmniPath ? readOmniQuotaPools(resolvedOmniPath, now) : [];
     for (const op of omniPools) {
       const existingIdx = families.findIndex((f) => f.key === op.key);
@@ -148,6 +149,15 @@ export function readAgyPoolQuotaSummary(poolPath = DEFAULT_AGY_POOL_PATH, now = 
         families[existingIdx] = { ...families[existingIdx], ...op };
       } else {
         families.push(op);
+      }
+    }
+
+    // 在真实运行环境（接入 omni-link 后），若反重力自带的 anthropic 未被独立池替换且无单独显示需求，自动收起避免混淆
+    if (resolvedOmniPath && omniPools.length > 0) {
+      for (let i = families.length - 1; i >= 0; i -= 1) {
+        if (families[i].key === "anthropic" && families[i].source === "agy") {
+          families.splice(i, 1);
+        }
       }
     }
 

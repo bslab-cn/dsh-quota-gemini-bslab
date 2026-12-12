@@ -3669,7 +3669,8 @@ test("readAgyPoolQuotaSummary 动态融合 omni-link 多池余量，退订池自
           id: "acc1",
           enabled: true,
           quotas: {
-            google: { remainingFraction: 0.9, resetTime: "2026-12-12T09:00:00Z", weeklyFraction: 0.3, weeklyResetTime: "2026-12-13T00:00:00Z" }
+            google: { remainingFraction: 0.9, resetTime: "2026-12-12T09:00:00Z", weeklyFraction: 0.3, weeklyResetTime: "2026-12-13T00:00:00Z" },
+            anthropic: { remainingFraction: 1, weeklyFraction: 0.88, weeklyResetTime: "2026-12-18T02:00:00Z" }
           }
         }
       ]
@@ -3693,12 +3694,13 @@ test("readAgyPoolQuotaSummary 动态融合 omni-link 多池余量，退订池自
         },
         "claude-code": {
           key: "claude-code",
-          family: "anthropic-direct",
-          label: "Claude 独立 (pro)",
+          family: "anthropic",
+          label: "Claude (独立 pro)",
           available: true,
-          fiveHour: null,
-          weekly: null,
-          note: "独立 pro 订阅在线"
+          fiveHour: 100,
+          weekly: 95,
+          weeklyResetAt: "2026-12-12T15:00:00Z",
+          note: "独立 pro 订阅 · 同步自 Codex余量"
         },
         removed: {
           key: "removed",
@@ -3713,6 +3715,7 @@ test("readAgyPoolQuotaSummary 动态融合 omni-link 多池余量，退订池自
 
   const summary = readAgyPoolQuotaSummary(poolPath, now, omniPath);
   assert.ok(summary);
+  // 应只保留 Google + 独立 Claude（覆盖反重力自带 Claude）+ OpenAI (Codex)，绝不重复显示两行 Claude
   assert.equal(summary.families.length, 3);
   const codexFam = summary.families.find((f) => f.key === "openai");
   assert.equal(codexFam.weekly, 99);
@@ -3720,13 +3723,15 @@ test("readAgyPoolQuotaSummary 动态融合 omni-link 多池余量，退订池自
   assert.ok(codexFam.note.includes("重置券 2 张"));
   assert.ok(summary.compactTag.includes("Codex周 99%"));
 
-  const claudeDirect = summary.families.find((f) => f.key === "anthropic-direct");
-  assert.equal(claudeDirect.statusOnly, true);
+  const claudeDirect = summary.families.find((f) => f.key === "anthropic");
+  assert.equal(claudeDirect.source, "omni");
+  assert.equal(claudeDirect.fiveHour, 100);
+  assert.equal(claudeDirect.weekly, 95);
   assert.equal(summary.families.find((f) => f.key === "retired"), undefined);
 
   assert.equal(inferQuotaFamilyFromModel("gpt-6.3-astra"), "openai");
   assert.equal(inferQuotaFamilyFromModel("codex__gpt-6.2-sol@@ultra"), "openai");
-  assert.equal(inferQuotaFamilyFromModel("claude-code__claude-opus-5-5@@max"), "anthropic-direct");
+  assert.equal(inferQuotaFamilyFromModel("claude-code__claude-opus-5-5@@max"), "anthropic");
   assert.equal(inferQuotaFamilyFromModel("claude-fable-5-2"), "anthropic");
   assert.equal(formatEffortLabel("ultra", "Ultra", "zh"), "极智多代理 (ultra)");
   assert.equal(formatEffortLabel("persistent", "Persistent", "zh"), "持久深挖 (persistent)");
