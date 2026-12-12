@@ -1579,6 +1579,8 @@ window.__ModuleLoader__.load({
               ref: btnRef,
               type: "button",
               className: `dge-quota-btn${isLow ? " is-low" : ""}`,
+              "data-dge-quota-badge": "1",
+              "data-metric-kind": "quota",
               title: tooltip,
               "aria-label": tooltip,
               onClick: () => {
