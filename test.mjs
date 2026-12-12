@@ -3653,3 +3653,82 @@ test("HTTP 路由强制通过 DSH connection 准入校验（requestRejection / a
 
   for (const d of disposers) d();
 });
+
+test("readAgyPoolQuotaSummary 动态融合 omni-link 多池余量，退订池自动隐身且支持新模型家族识别", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dge-omni-merge-"));
+  const poolPath = path.join(dir, "pool.json");
+  const omniPath = path.join(dir, "quotas.json");
+  const now = Date.parse("2026-12-12T06:00:00Z");
+
+  fs.writeFileSync(
+    poolPath,
+    JSON.stringify({
+      primaryAccountId: "acc1",
+      accounts: [
+        {
+          id: "acc1",
+          enabled: true,
+          quotas: {
+            google: { remainingFraction: 0.9, resetTime: "2026-12-12T09:00:00Z", weeklyFraction: 0.3, weeklyResetTime: "2026-12-13T00:00:00Z" }
+          }
+        }
+      ]
+    }),
+    "utf8"
+  );
+  fs.writeFileSync(
+    omniPath,
+    JSON.stringify({
+      version: 1,
+      pools: {
+        codex: {
+          key: "codex",
+          family: "openai",
+          label: "OpenAI (Codex)",
+          available: true,
+          fiveHour: null,
+          weekly: 99,
+          weeklyResetAt: "2026-12-19T05:00:00Z",
+          note: "套餐 prolite · 重置券 2 张"
+        },
+        "claude-code": {
+          key: "claude-code",
+          family: "anthropic-direct",
+          label: "Claude 独立 (pro)",
+          available: true,
+          fiveHour: null,
+          weekly: null,
+          note: "独立 pro 订阅在线"
+        },
+        removed: {
+          key: "removed",
+          family: "retired",
+          label: "已退订",
+          available: false
+        }
+      }
+    }),
+    "utf8"
+  );
+
+  const summary = readAgyPoolQuotaSummary(poolPath, now, omniPath);
+  assert.ok(summary);
+  assert.equal(summary.families.length, 3);
+  const codexFam = summary.families.find((f) => f.key === "openai");
+  assert.equal(codexFam.weekly, 99);
+  assert.equal(codexFam.fiveHour, null);
+  assert.ok(codexFam.note.includes("重置券 2 张"));
+  assert.ok(summary.compactTag.includes("Codex周 99%"));
+
+  const claudeDirect = summary.families.find((f) => f.key === "anthropic-direct");
+  assert.equal(claudeDirect.statusOnly, true);
+  assert.equal(summary.families.find((f) => f.key === "retired"), undefined);
+
+  assert.equal(inferQuotaFamilyFromModel("gpt-6.3-astra"), "openai");
+  assert.equal(inferQuotaFamilyFromModel("codex__gpt-6.2-sol@@ultra"), "openai");
+  assert.equal(inferQuotaFamilyFromModel("claude-code__claude-opus-5-5@@max"), "anthropic-direct");
+  assert.equal(inferQuotaFamilyFromModel("claude-fable-5-2"), "anthropic");
+  assert.equal(formatEffortLabel("ultra", "Ultra", "zh"), "极智多代理 (ultra)");
+  assert.equal(formatEffortLabel("persistent", "Persistent", "zh"), "持久深挖 (persistent)");
+});
+

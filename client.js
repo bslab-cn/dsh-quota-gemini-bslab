@@ -1450,7 +1450,7 @@ window.__ModuleLoader__.load({
             className: "dge-popover dge-quota-pop",
             style: pos,
             role: "dialog",
-            "aria-label": "当前 AGY 剩余额度",
+            "aria-label": "当前在线 AI 全池余量",
           },
           h(
             "div",
@@ -1458,8 +1458,8 @@ window.__ModuleLoader__.load({
             h(
               "div",
               { className: "dge-quota-title-wrap" },
-              h("span", { className: "dge-quota-title" }, "当前 AGY 剩余额度"),
-              data.accountCount > 0 && h("span", { className: "dge-quota-acc-tag" }, `${data.accountCount} 个账号`),
+              h("span", { className: "dge-quota-title" }, "在线 AI 全池余量"),
+              data.accountCount > 0 && h("span", { className: "dge-quota-acc-tag" }, `${families.length} 个活池`),
             ),
             h(
               "button",
@@ -1489,7 +1489,18 @@ window.__ModuleLoader__.load({
                 isCur && h("span", { className: "dge-quota-cur-badge" }, "当前"),
               ),
               renderBarRow("5h", "外环 · 5 小时池", fam.fiveHour, fam.fiveHourReset),
-              renderBarRow("wk", "内环 · 周总额度", fam.weekly, fam.weeklyReset),
+              renderBarRow("wk", fam.fiveHour === null ? "周总额度" : "内环 · 周总额度", fam.weekly, fam.weeklyReset),
+              fam.note &&
+                h(
+                  "div",
+                  {
+                    key: "note",
+                    className: "dge-quota-row-label",
+                    style: { fontSize: "11px", opacity: 0.78, marginTop: "2px" },
+                    title: fam.note,
+                  },
+                  fam.statusOnly ? `● ${fam.note}` : fam.note,
+                ),
             );
           }),
           h(
@@ -1561,14 +1572,16 @@ window.__ModuleLoader__.load({
 
         const has5h = typeof active.fiveHour === "number" && Number.isFinite(active.fiveHour);
         const hasWk = typeof active.weekly === "number" && Number.isFinite(active.weekly);
-        if (!has5h && !hasWk) return null;
+        const statusOnly = !has5h && !hasWk;
+        if (statusOnly && !active.note) return null;
 
         const primaryPct = has5h ? active.fiveHour : active.weekly;
-        const isLow = (has5h && active.fiveHour <= 20) || (hasWk && active.weekly <= 20);
+        const isLow = Boolean(active.rateLimited) || (has5h && active.fiveHour <= 20) || (hasWk && active.weekly <= 20);
         const tipParts = [];
         if (has5h) tipParts.push(`外环 5小时池 ${active.fiveHour}%${active.fiveHourReset ? `（${active.fiveHourReset}）` : ""}`);
-        if (hasWk) tipParts.push(`内环 周总额度 ${active.weekly}%${active.weeklyReset ? `（${active.weeklyReset}）` : ""}`);
-        const tooltip = `${active.label || "AGY"} · ${tipParts.join(" · ")}｜点击查看各模型池详情`;
+        if (hasWk) tipParts.push(`${has5h ? "内环 " : ""}周总额度 ${active.weekly}%${active.weeklyReset ? `（${active.weeklyReset}）` : ""}`);
+        if (active.note) tipParts.push(active.note);
+        const tooltip = `${active.label || "AI 池"} · ${tipParts.join(" · ")}｜点击查看全池详情`;
 
         return h(
           React.Fragment,
@@ -1589,8 +1602,10 @@ window.__ModuleLoader__.load({
                 if (next) fetchQuota();
               },
             },
-            renderDualRingSvg(h, active.fiveHour, active.weekly, 18),
-            h("span", null, `${primaryPct}%`),
+            statusOnly
+              ? h("span", { style: { color: active.rateLimited ? "#f97316" : "#10b981", fontSize: "10px", lineHeight: 1 } }, "●")
+              : renderDualRingSvg(h, active.fiveHour, active.weekly, 18),
+            h("span", null, statusOnly ? (active.rateLimited ? "限流" : "在线") : `${primaryPct}%`),
           ),
           h(QuotaDetailPopover, {
             open,

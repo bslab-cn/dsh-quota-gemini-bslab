@@ -14,6 +14,8 @@ const EFFORT_LABELS_ZH = {
   high: "高 (high)",
   xhigh: "超高 (xhigh)",
   max: "极高 (max)",
+  ultra: "极智多代理 (ultra)",
+  persistent: "持久深挖 (persistent)",
   thinking: "思考 (thinking)"
 };
 
@@ -26,6 +28,8 @@ const EFFORT_LABELS_EN = {
   high: "High",
   xhigh: "Extra High",
   max: "Max",
+  ultra: "Ultra",
+  persistent: "Persistent",
   thinking: "Thinking"
 };
 
@@ -40,6 +44,8 @@ export const VALID_EFFORTS = new Set([
   "high",
   "xhigh",
   "max",
+  "ultra",
+  "persistent",
   "thinking"
 ]);
 

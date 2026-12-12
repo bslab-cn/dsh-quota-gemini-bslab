@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 
 export const DEFAULT_AGY_POOL_PATH = path.join(os.homedir(), ".dsh", "agy-accounts", "pool.json");
+export const DEFAULT_OMNI_QUOTA_PATH = path.join(os.homedir(), ".dsh", "omni-link", "quotas.json");
 export const CACHE_WARM_WINDOW_MS = 5 * 60_000;
 
 export function formatCacheWarmthStatus(tracker, now = Date.now()) {
@@ -51,43 +52,108 @@ function bucketResetWindow(isoStr, bucketMs, now) {
   return String(Math.floor(diffMs / bucketMs));
 }
 
-export function readAgyPoolQuotaSummary(poolPath = DEFAULT_AGY_POOL_PATH, now = Date.now()) {
+export function readOmniQuotaPools(omniQuotaPath = DEFAULT_OMNI_QUOTA_PATH, now = Date.now()) {
   try {
-    if (!poolPath || !fs.existsSync(poolPath)) return null;
-    const raw = JSON.parse(fs.readFileSync(poolPath, "utf8"));
-    const accounts = Array.isArray(raw?.accounts) ? raw.accounts.filter((a) => a && a.enabled !== false) : [];
-    if (accounts.length === 0) return null;
-    const activeId = raw?.activeAccountIds?.google ?? raw?.lastActiveAccountId ?? raw?.primaryAccountId;
-    const acc = accounts.find((a) => a.id === activeId) ?? accounts[0];
-    const quotas = acc?.quotas && typeof acc.quotas === "object" ? acc.quotas : {};
-    const familyOrder = [
-      { key: "google", label: "Google (Gemini)" },
-      { key: "anthropic", label: "Anthropic (Claude)" },
-      { key: "openai", label: "OpenAI" }
-    ];
-    const families = [];
-    for (const f of familyOrder) {
-      const q = quotas[f.key];
-      if (!q || typeof q !== "object") continue;
-      const fiveHour = typeof q.remainingFraction === "number" && Number.isFinite(q.remainingFraction)
-        ? Math.max(0, Math.min(100, Math.round(q.remainingFraction * 100)))
+    if (!omniQuotaPath || !fs.existsSync(omniQuotaPath)) return [];
+    const raw = JSON.parse(fs.readFileSync(omniQuotaPath, "utf8"));
+    const pools = raw?.pools && typeof raw.pools === "object" ? Object.values(raw.pools) : [];
+    const out = [];
+    for (const p of pools) {
+      if (!p || typeof p !== "object" || p.available === false) continue;
+      const key = String(p.family || p.key || "").trim();
+      if (!key) continue;
+      const fiveHour = typeof p.fiveHour === "number" && Number.isFinite(p.fiveHour)
+        ? Math.max(0, Math.min(100, Math.round(p.fiveHour)))
         : null;
-      const weekly = typeof q.weeklyFraction === "number" && Number.isFinite(q.weeklyFraction)
-        ? Math.max(0, Math.min(100, Math.round(q.weeklyFraction * 100)))
+      const weekly = typeof p.weekly === "number" && Number.isFinite(p.weekly)
+        ? Math.max(0, Math.min(100, Math.round(p.weekly)))
         : null;
-      if (fiveHour === null && weekly === null) continue;
-      families.push({
-        key: f.key,
-        label: f.label,
+      out.push({
+        key,
+        poolKey: String(p.key || key),
+        provider: String(p.provider || p.key || ""),
+        label: String(p.label || p.key || key),
+        source: "omni",
         fiveHour,
-        fiveHourReset: formatResetCountdown(q.resetTime, now),
-        fiveHourResetAt: typeof q.resetTime === "string" ? q.resetTime : "",
+        fiveHourReset: formatResetCountdown(p.fiveHourResetAt, now),
+        fiveHourResetAt: typeof p.fiveHourResetAt === "string" ? p.fiveHourResetAt : "",
         weekly,
-        weeklyReset: formatResetCountdown(q.weeklyResetTime, now),
-        weeklyResetAt: typeof q.weeklyResetTime === "string" ? q.weeklyResetTime : ""
+        weeklyReset: formatResetCountdown(p.weeklyResetAt, now),
+        weeklyResetAt: typeof p.weeklyResetAt === "string" ? p.weeklyResetAt : "",
+        note: typeof p.note === "string" ? p.note : "",
+        rateLimited: Boolean(p.rateLimited),
+        statusOnly: fiveHour === null && weekly === null
       });
     }
-    const primary = families.find((f) => f.key === "google") ?? families[0] ?? null;
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+export function readAgyPoolQuotaSummary(poolPath = DEFAULT_AGY_POOL_PATH, now = Date.now(), omniQuotaPath) {
+  try {
+    const resolvedOmniPath = omniQuotaPath !== undefined
+      ? omniQuotaPath
+      : (poolPath === DEFAULT_AGY_POOL_PATH ? DEFAULT_OMNI_QUOTA_PATH : "");
+
+    const families = [];
+    let accountCount = 0;
+    let accId = "";
+
+    if (poolPath && fs.existsSync(poolPath)) {
+      const raw = JSON.parse(fs.readFileSync(poolPath, "utf8"));
+      const accounts = Array.isArray(raw?.accounts) ? raw.accounts.filter((a) => a && a.enabled !== false) : [];
+      accountCount = accounts.length;
+      if (accounts.length > 0) {
+        const activeId = raw?.activeAccountIds?.google ?? raw?.lastActiveAccountId ?? raw?.primaryAccountId;
+        const acc = accounts.find((a) => a.id === activeId) ?? accounts[0];
+        accId = String(acc?.id ?? "");
+        const quotas = acc?.quotas && typeof acc.quotas === "object" ? acc.quotas : {};
+        const familyOrder = [
+          { key: "google", label: "Google (Gemini)" },
+          { key: "anthropic", label: "Anthropic (Claude)" },
+          { key: "openai", label: "OpenAI" }
+        ];
+        for (const f of familyOrder) {
+          const q = quotas[f.key];
+          if (!q || typeof q !== "object") continue;
+          const fiveHour = typeof q.remainingFraction === "number" && Number.isFinite(q.remainingFraction)
+            ? Math.max(0, Math.min(100, Math.round(q.remainingFraction * 100)))
+            : null;
+          const weekly = typeof q.weeklyFraction === "number" && Number.isFinite(q.weeklyFraction)
+            ? Math.max(0, Math.min(100, Math.round(q.weeklyFraction * 100)))
+            : null;
+          if (fiveHour === null && weekly === null) continue;
+          families.push({
+            key: f.key,
+            label: f.label,
+            source: "agy",
+            fiveHour,
+            fiveHourReset: formatResetCountdown(q.resetTime, now),
+            fiveHourResetAt: typeof q.resetTime === "string" ? q.resetTime : "",
+            weekly,
+            weeklyReset: formatResetCountdown(q.weeklyResetTime, now),
+            weeklyResetAt: typeof q.weeklyResetTime === "string" ? q.weeklyResetTime : ""
+          });
+        }
+      }
+    }
+
+    // 动态融合母舰实时存活池（退订下线的池不会出现在 quotas.json 中，自动隐身）
+    const omniPools = resolvedOmniPath ? readOmniQuotaPools(resolvedOmniPath, now) : [];
+    for (const op of omniPools) {
+      const existingIdx = families.findIndex((f) => f.key === op.key);
+      if (existingIdx >= 0) {
+        families[existingIdx] = { ...families[existingIdx], ...op };
+      } else {
+        families.push(op);
+      }
+    }
+
+    if (families.length === 0) return null;
+
+    const primary = families.find((f) => f.key === "google") ?? families.find((f) => !f.statusOnly) ?? families[0] ?? null;
     const compactParts = [];
     if (primary?.fiveHour !== null && primary?.fiveHour !== undefined) {
       const r5 = primary.fiveHourReset ? `(${primary.fiveHourReset})` : "";
@@ -97,19 +163,25 @@ export function readAgyPoolQuotaSummary(poolPath = DEFAULT_AGY_POOL_PATH, now = 
       const rw = primary.weeklyReset ? `(${primary.weeklyReset})` : "";
       compactParts.push(`周 ${primary.weekly}%${rw}`);
     }
+    const codexPool = families.find((f) => f.key === "openai" && f.source === "omni");
+    if (codexPool && typeof codexPool.weekly === "number") {
+      compactParts.push(`Codex周 ${codexPool.weekly}%`);
+    }
 
-    const refreshKey = primary
-      ? [
-          `acc:${acc?.id ?? ""}`,
-          `5h:${primary.fiveHour ?? "na"}`,
-          `5hb:${bucketResetWindow(primary.fiveHourResetAt, 15 * 60_000, now)}`,
-          `wk:${primary.weekly ?? "na"}`,
-          `wkb:${bucketResetWindow(primary.weeklyResetAt, 60 * 60_000, now)}`
-        ].join("|")
-      : "";
+    const refreshKey = families
+      .map((f) => [
+        f.key,
+        `5h:${f.fiveHour ?? "na"}`,
+        `5hb:${bucketResetWindow(f.fiveHourResetAt, 15 * 60_000, now)}`,
+        `wk:${f.weekly ?? "na"}`,
+        `wkb:${bucketResetWindow(f.weeklyResetAt, 60 * 60_000, now)}`,
+        f.rateLimited ? "rl" : ""
+      ].join(":"))
+      .join("|") + `|acc:${accId}`;
 
     return {
-      accountCount: accounts.length,
+      accountCount,
+      omniPoolCount: omniPools.length,
       primary,
       compactTag: compactParts.join(" / "),
       refreshKey,
@@ -122,19 +194,31 @@ export function readAgyPoolQuotaSummary(poolPath = DEFAULT_AGY_POOL_PATH, now = 
 
 export function formatQuotaMarkdown(summary) {
   if (!summary || !Array.isArray(summary.families) || summary.families.length === 0) {
-    return "暂未读取到 AGY 额度数据（请确认 `dsh-agy-link` 已登录并同步过配额）。";
+    return "暂未读取到在线 AI 池额度数据（请确认 `dsh-agy-link` 或 `dsh-omni-link` 已登录并同步过配额）。";
   }
+  const hasNotes = summary.families.some((f) => f.note);
+  const titleParts = [];
+  if (summary.accountCount > 0) titleParts.push(`AGY 账号池：${summary.accountCount} 个`);
+  if (summary.omniPoolCount > 0) titleParts.push(`独立驱动池：${summary.omniPoolCount} 个`);
   const lines = [
-    `### AGY 实时额度（活跃账号池：${summary.accountCount} 个）`,
-    `| 模型家族 | 5 小时剩余 | 5 小时重置 | 周剩余额度 | 周重置 |`,
-    `| :--- | :--- | :--- | :--- | :--- |`
+    `### 在线 AI 全池实时额度（${titleParts.join(" · ") || "动态探测"}）`,
+    hasNotes
+      ? `| 模型池 | 5 小时剩余 | 5 小时重置 | 周剩余额度 | 周重置 | 说明 |`
+      : `| 模型家族 | 5 小时剩余 | 5 小时重置 | 周剩余额度 | 周重置 |`,
+    hasNotes
+      ? `| :--- | :--- | :--- | :--- | :--- | :--- |`
+      : `| :--- | :--- | :--- | :--- | :--- |`
   ];
   for (const f of summary.families) {
     const h5 = f.fiveHour === null ? "—" : `**${f.fiveHour}%**`;
     const h5r = f.fiveHourReset || "—";
     const wk = f.weekly === null ? "—" : `**${f.weekly}%**`;
     const wkr = f.weeklyReset || "—";
-    lines.push(`| ${f.label} | ${h5} | ${h5r} | ${wk} | ${wkr} |`);
+    if (hasNotes) {
+      lines.push(`| ${f.label} | ${h5} | ${h5r} | ${wk} | ${wkr} | ${f.note || "—"} |`);
+    } else {
+      lines.push(`| ${f.label} | ${h5} | ${h5r} | ${wk} | ${wkr} |`);
+    }
   }
   return lines.join("\n");
 }

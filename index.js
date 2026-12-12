@@ -251,8 +251,9 @@ function handleEffortModeHttpRequest(req, res, runtimeState, logFn = () => {}) {
 function inferQuotaFamilyFromModel(modelId) {
   const s = String(modelId || "").trim().toLowerCase();
   if (!s) return "";
-  if (/(claude|anthropic|sonnet|opus|haiku)/.test(s)) return "anthropic";
-  if (/(^gpt|\/gpt|openai|gpt-oss|o1-|o3-|o4-)/.test(s)) return "openai";
+  if (s.startsWith("claude-code") || s.includes("claude-code__")) return "anthropic-direct";
+  if (/(claude|anthropic|sonnet|opus|haiku|fable)/.test(s)) return "anthropic";
+  if (/(^gpt|\/gpt|openai|gpt-oss|codex|astra|sol|terra|luna|o1-|o3-|o4-)/.test(s)) return "openai";
   if (/(gemini|google|neon|carbon|hydrogen|argon|flash|pro)/.test(s)) return "google";
   return "";
 }
