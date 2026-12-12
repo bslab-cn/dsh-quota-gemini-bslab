@@ -55,6 +55,7 @@ import {
   HOST_RELOAD_STREAM_PATH,
   createHostOpsController
 } from "./host-ops.js";
+import { registerGoEffortDshGoNative } from "./dsh-go-native.js";
 
 export const EFFORT_MODE_API_PATH = "/api/dsh-go-effort/effort-mode";
 export const QUOTA_API_PATH = "/api/dsh-go-effort/quota";
@@ -426,11 +427,6 @@ export function apply(ctx, entryConfig = {}) {
     llmMethods: [...new Set(llmKeys)].slice(0, 30)
   });
 
-  if (!llm || typeof llm.registerAdapter !== "function") {
-    writeLog("ctx.llm.registerAdapter unavailable");
-    return;
-  }
-
   const runtimeState = {
     startedAt: new Date().toISOString(),
     llmAdapterLoaded,
@@ -440,6 +436,22 @@ export function apply(ctx, entryConfig = {}) {
     lastExpandedCount: 0,
     lastMdList: []
   };
+  const hostOps = createHostOpsController({ ctx, writeLog });
+  const nativeBridge = registerGoEffortDshGoNative(ctx, {
+    runtimeState,
+    hostOps,
+    readQuotaSummary: () => readAgyPoolQuotaSummary(cfg.agyPoolPath),
+    formatCacheWarmth: () => formatCacheWarmthStatus(runtimeState.cacheTracker),
+    writeLog
+  });
+
+  if (!llm || typeof llm.registerAdapter !== "function") {
+    writeLog("ctx.llm.registerAdapter unavailable");
+    ctx.effect?.(() => () => {
+      try { hostOps.dispose(); } catch {}
+    });
+    return;
+  }
 
   const rawListModels = typeof llm.listModels === "function" ? llm.listModels : null;
   const enrichCache = new Map();
@@ -519,6 +531,7 @@ export function apply(ctx, entryConfig = {}) {
       try {
         ctx.emit?.("llm/providers-changed");
       } catch {}
+      nativeBridge.notifyChange();
     };
     const scheduleCheck = () => {
       if (quotaDebounce) clearTimeout(quotaDebounce);
@@ -551,7 +564,6 @@ export function apply(ctx, entryConfig = {}) {
   const offOutsourcePreStep = installOutsourcePreStepHook(ctx, outsourceStore, writeLog, outsourceDirectQueue);
   const offOutsourceLlmStream = installOutsourceLlmStreamHook(ctx, outsourceStore, outsourceDirectQueue, { writeLog });
   const offSmartEffortStream = installSmartEffortLlmStreamHook(ctx, cfg, runtimeState, writeLog);
-  const hostOps = createHostOpsController({ ctx, writeLog });
 
   const commandDisposers = [];
   let commandsSvc = null;
@@ -612,6 +624,7 @@ export function apply(ctx, entryConfig = {}) {
         }
         runtimeState.effortOverride = arg;
         writeLog("effort override updated", { effortOverride: arg });
+        nativeBridge.notifyChange();
         return {
           kind: "success",
           text: arg === "smart"

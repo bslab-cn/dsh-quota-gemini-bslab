@@ -1,6 +1,6 @@
 {
   "name": "dsh-go-effort",
-  "version": "0.9.0",
+  "version": "0.10.0",
   "description": "DSH Desktop & DSH Go power-pack: composer dual-ring AI quota meter (5h outer / weekly inner + reset countdown popover), smart thinking-effort toggle & direct model picker, free Web Gemini dual-pool switcher, remote host maintenance (/dsh-host), and /md /quota /effort /go-status commands.",
   "author": "dawangjiaowolaixunshan-dot",
   "repository": {
@@ -15,6 +15,7 @@
   "main": "./index.js",
   "files": [
     "index.js",
+    "dsh-go-native.js",
     "client.js",
     "outsource.js",
     "web-gemini-runner.js",
@@ -53,8 +54,74 @@
       "platform": "web"
     }
   },
+  "dshGo": {
+    "v": 1,
+    "minApp": "1.5.0",
+    "title": {
+      "zh": "额度与档位",
+      "en": "Quota & Effort"
+    },
+    "icon": "chart",
+    "contributes": {
+      "composer.strip": [
+        {
+          "id": "quota-strip",
+          "icon": "chart",
+          "panel": "quota-panel"
+        }
+      ],
+      "composer.actions": [
+        {
+          "id": "cycle-effort",
+          "label": {
+            "zh": "切思考档",
+            "en": "Effort"
+          },
+          "icon": "bolt"
+        },
+        {
+          "id": "open-quota",
+          "label": {
+            "zh": "查额度",
+            "en": "Quota"
+          },
+          "icon": "chart",
+          "effect": {
+            "type": "open",
+            "page": "panel:quota-panel"
+          }
+        }
+      ],
+      "panels": [
+        {
+          "id": "quota-panel",
+          "title": {
+            "zh": "额度与档位",
+            "en": "Quota & Effort"
+          },
+          "icon": "chart",
+          "placement": [
+            "session.tab",
+            "chat.panel",
+            "features"
+          ]
+        },
+        {
+          "id": "host-ops-panel",
+          "title": {
+            "zh": "宿主机运维",
+            "en": "Host Ops"
+          },
+          "icon": "wrench",
+          "placement": [
+            "features"
+          ]
+        }
+      ]
+    }
+  },
   "scripts": {
-    "test": "node --test ./test.mjs ./host-ops.test.mjs ./smart-router.test.mjs"
+    "test": "node --test ./test.mjs ./host-ops.test.mjs ./smart-router.test.mjs ./dsh-go-native.test.mjs"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "*",
