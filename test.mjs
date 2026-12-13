@@ -4229,6 +4229,50 @@ test("新版 Gemini.app 回复正文位于 AXButton.label 时可无损提取完�
   assert.doesNotMatch(extracted, /Good response|Copy response|发起新对话/);
 });
 
+test("桌面端 4 层抗改版防线：未知新 role 兜底扫描、回复动作栏/复制按钮识别、控件摘要与版本漂移预警", async () => {
+  const {
+    extractLatestAssistantReply,
+    hasReplyActionBar,
+    findReplyCopyButton,
+    summarizeReplyZoneRoles,
+    checkGeminiAppVersionDrift,
+    recordVerifiedGeminiAppVersion
+  } = await import("./gemini-desktop-driver.js");
+
+  // 1. 未来谷歌把回复换壳为未知 AXWebArea / AXCell 时，只要底部出现 Copy response，通用兜底扫描应直接捞出正文
+  const futureState = {
+    els: [
+      { role: "AXTextArea", label: "问问 Gemini", value: "", frame: { y: 900 } },
+      { role: "AXHeading", label: "用户提问", value: "", frame: { y: 200 } },
+      { role: "AXFutureCustomCard", label: "## 未来改版后的完整回复正文\n- 核心要点 A", value: "", frame: { y: 400 } },
+      { role: "AXButton", label: "Good response", value: "", frame: { y: 800 } },
+      { role: "AXButton", label: "Copy response", value: "", element_token: "tok-copy", frame: { y: 800 } }
+    ],
+    obs: []
+  };
+  assert.equal(hasReplyActionBar(futureState.els, 1), true);
+  assert.equal(findReplyCopyButton(futureState.els, 1)?.element_token, "tok-copy");
+  assert.match(summarizeReplyZoneRoles(futureState.els, 1), /AXFutureCustomCard/);
+  const fallbackBody = extractLatestAssistantReply(futureState);
+  assert.match(fallbackBody, /未来改版后的完整回复正文/);
+  assert.doesNotMatch(fallbackBody, /Good response|Copy response/);
+
+  // 2. 版本漂移预警与验证版本号落盘
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dge-ver-drift-"));
+  try {
+    const stateFile = path.join(tmpDir, "gemini-app-version.json");
+    recordVerifiedGeminiAppVersion("1.147.5.1526", { stateFile });
+    const same = checkGeminiAppVersionDrift({ stateFile, currentVersion: "1.147.5.1526" });
+    assert.equal(same.drifted, false);
+    const drifted = checkGeminiAppVersionDrift({ stateFile, currentVersion: "1.148.0.2000" });
+    assert.equal(drifted.drifted, true);
+    assert.match(drifted.warning, /1\.147\.5\.1526.*1\.148\.0\.2000/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+
 
 
 

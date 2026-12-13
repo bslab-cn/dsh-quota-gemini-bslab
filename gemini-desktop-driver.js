@@ -13,6 +13,8 @@ import path from "node:path";
 
 export const GEMINI_DESKTOP_BUNDLE_ID = "com.google.GeminiMacOS";
 export const DEFAULT_CUA_DRIVER_BIN = path.join(os.homedir(), ".local", "bin", "cua-driver");
+export const DEFAULT_GEMINI_APP_PLIST = "/Applications/Gemini.app/Contents/Info.plist";
+export const DEFAULT_GEMINI_VERSION_STATE_FILE = path.join(os.homedir(), ".dsh", "cache", "gemini-app-version.json");
 
 /** 单批写入输入框的安全字符上限与 UTF-8 字节上限（真机实测 28K 字符 / ~80KB 稳定秒过，80K 字符 / ~220KB 会触发单条消息挂起）。 */
 export const DESKTOP_BATCH_LIMIT_CHARS = 28_000;
@@ -199,6 +201,100 @@ export function cleanDesktopBody(text) {
 const DESKTOP_ACTION_BTN_RE =
   /^(?:Good response|Bad response|Regenerate|Copy response|More actions|Share|Export|Listen|Show thinking|Hide thinking|显示思路|隐藏思路|展开思路|收起思路|赞|踩|重新生成|复制|复制回答|更多|更多操作|分享|收听|发起新对话|打开迷你对话|提交|停止回答|停止生成)$/i;
 
+const REPLY_ACTION_BAR_RE = /^(?:Good response|Bad response|Regenerate|Copy response|重新生成|复制回答|复制)$/i;
+const REPLY_COPY_BTN_RE = /^(?:Copy response|复制回答|复制)$/i;
+
+/** 检测最后一条用户标题之后是否已挂载底部回复动作栏（说明回复已生成完毕）。 */
+export function hasReplyActionBar(els, afterIdx = -1) {
+  const start = afterIdx >= 0 ? afterIdx + 1 : 0;
+  for (let i = start; i < els.length; i++) {
+    const e = els[i];
+    if (e.role === "AXToolbar" || e.role === "AXMenuBar" || e.role === "AXMenuBarItem") break;
+    if (e.role === "AXButton" && REPLY_ACTION_BAR_RE.test(elLabel(e).trim())) return true;
+  }
+  return false;
+}
+
+/** 定位本轮回复底部的「Copy response / 复制回答」按钮，作为最后一道原生剪贴板兜底。 */
+export function findReplyCopyButton(els, afterIdx = -1) {
+  const start = afterIdx >= 0 ? afterIdx + 1 : 0;
+  for (let i = start; i < els.length; i++) {
+    const e = els[i];
+    if (e.role === "AXToolbar" || e.role === "AXMenuBar" || e.role === "AXMenuBarItem") break;
+    if (e.role === "AXButton" && e.element_token && REPLY_COPY_BTN_RE.test(elLabel(e).trim())) return e;
+  }
+  return null;
+}
+
+/** 汇总回复区前 15 个非空控件的匿名 role/长度摘要，用于改版早停熔断诊断。 */
+export function summarizeReplyZoneRoles(els, afterIdx = -1) {
+  const start = afterIdx >= 0 ? afterIdx + 1 : 0;
+  const out = [];
+  for (let i = start; i < els.length && out.length < 15; i++) {
+    const e = els[i];
+    if (e.role === "AXToolbar" || e.role === "AXMenuBar" || e.role === "AXMenuBarItem") break;
+    const lblLen = String(e.label ?? "").trim().length;
+    const valLen = String(e.value ?? "").trim().length;
+    const shortLbl = lblLen > 0 && lblLen <= 24 ? `(${String(e.label).trim()})` : "";
+    out.push(`${e.role}[lbl:${lblLen},val:${valLen}]${shortLbl}`);
+  }
+  return out.join(", ") || "(empty)";
+}
+
+/** 读取本机 Gemini.app 版本号（Info.plist），零外部依赖。 */
+export function readGeminiAppVersion({ plistPath = DEFAULT_GEMINI_APP_PLIST, execSyncFn = execFileSync } = {}) {
+  try {
+    if (!fs.existsSync(plistPath)) return "";
+    const raw = fs.readFileSync(plistPath, "utf8");
+    const m = raw.match(/<key>CFBundleShortVersionString<\/key>\s*<string>([^<]+)<\/string>/);
+    if (m && m[1]) return m[1].trim();
+  } catch {
+    // Fall through to plutil for binary plists
+  }
+  try {
+    const out = String(execSyncFn("plutil", ["-extract", "CFBundleShortVersionString", "raw", "--", plistPath], { encoding: "utf8", timeout: 3_000 }) || "").trim();
+    return out;
+  } catch {
+    return "";
+  }
+}
+
+/** 对比当前 Gemini.app 版本与上次验证通过的版本，提前预警静默升级漂移。 */
+export function checkGeminiAppVersionDrift({
+  stateFile = DEFAULT_GEMINI_VERSION_STATE_FILE,
+  currentVersion = readGeminiAppVersion()
+} = {}) {
+  const cur = String(currentVersion || "").trim();
+  let verifiedVersion = "";
+  try {
+    if (fs.existsSync(stateFile)) {
+      const data = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+      verifiedVersion = String(data?.verifiedVersion || "").trim();
+    }
+  } catch {
+    // Ignore corrupt state file
+  }
+  const drifted = Boolean(cur && verifiedVersion && cur !== verifiedVersion);
+  return {
+    currentVersion: cur,
+    verifiedVersion,
+    drifted,
+    warning: drifted ? `⚠️ 检测到 Gemini.app 已从已验证版本 v${verifiedVersion} 升级至 v${cur}（如遇界面改版将自动启用兜底抓取与早停诊断）` : ""
+  };
+}
+
+/** 记录本机已实测抓回完整回复的 Gemini.app 版本号。 */
+export function recordVerifiedGeminiAppVersion(version, { stateFile = DEFAULT_GEMINI_VERSION_STATE_FILE } = {}) {
+  const v = String(version || "").trim();
+  if (!v) return;
+  try {
+    fs.mkdirSync(path.dirname(stateFile), { recursive: true });
+    fs.writeFileSync(stateFile, JSON.stringify({ verifiedVersion: v, verifiedAt: new Date().toISOString() }, null, 2), "utf8");
+  } catch {
+    // Non-fatal
+  }
+}
+
 /**
  * 提取“本轮最新助手回复”：最后一条用户标题之后的静态文本 / 分组 / 文本区，
  * 以及新版 Gemini.app 的回复内容 AXButton（其 label 包含完整 Markdown 原文），
@@ -266,7 +362,26 @@ export function extractLatestAssistantReply(state) {
     )
   );
   uniq.sort((a, b) => a.y - b.y || a.order - b.order);
-  return cleanDesktopBody(uniq.map((p) => p.text).join("\n\n"));
+  const primary = cleanDesktopBody(uniq.map((p) => p.text).join("\n\n"));
+  if (primary) return primary;
+
+  // 第一层抗改版兜底：若常规 role 均抓空，但底部回复动作栏已出现，则放开 role 白名单扫描回复区任意可见控件
+  if (hasReplyActionBar(els, lastIdx)) {
+    let bestText = "";
+    for (let i = lastIdx + 1; i < els.length; i++) {
+      const e = els[i];
+      if (e.role === "AXToolbar" || e.role === "AXMenuBar" || e.role === "AXMenuBarItem") break;
+      const cands = [norm(e.label ?? "").trim(), norm(e.value ?? "").trim(), norm(e.title ?? "").trim()].filter(Boolean);
+      for (const c of cands) {
+        if (DESKTOP_ACTION_BTN_RE.test(c) || DISCLAIMER_RE.test(c)) continue;
+        if (c.length >= 8 && c.length > bestText.length) {
+          bestText = c;
+        }
+      }
+    }
+    if (bestText) return cleanDesktopBody(bestText);
+  }
+  return "";
 }
 
 // ───────────── 零依赖办公文档 / 文字版 PDF 正文提取（全部本机系统自带命令，无第三方 npm 依赖） ─────────────
@@ -741,16 +856,28 @@ export function buildInlinePrompt(promptText, blocks = []) {
   return parts.join("\n");
 }
 
-/** 检测桌面端是否可用。返回 { available, reason, pid, windowId, title }。 */
+/** 检测桌面端是否可用。返回 { available, reason, pid, windowId, title, version, versionDrifted, versionWarning }。 */
 export async function checkGeminiDesktopAvailable({
   execCua = createCuaExecutor(),
   platform = process.platform,
   session = "",
+  versionStateFile = DEFAULT_GEMINI_VERSION_STATE_FILE,
   signal
 } = {}) {
   if (platform !== "darwin") return { available: false, reason: "当前不是 macOS，无法使用官方桌面端 Gemini.app" };
   try {
-    return await locateMainWindow({ execCua, session, signal });
+    const res = await locateMainWindow({ execCua, session, signal });
+    if (res?.available) {
+      const drift = checkGeminiAppVersionDrift({ stateFile: versionStateFile });
+      return {
+        ...res,
+        version: drift.currentVersion,
+        verifiedVersion: drift.verifiedVersion,
+        versionDrifted: drift.drifted,
+        versionWarning: drift.warning
+      };
+    }
+    return res;
   } catch (err) {
     return { available: false, reason: `cua-driver 不可达或调用失败：${err?.message || err}` };
   }
@@ -1054,6 +1181,10 @@ export async function* runGeminiDesktop({
     const actualLabel = cur ? `${cur.code.startsWith("4") ? cur.code : "4 " + cur.code}${shownThinking ? " " + shownThinking : ""}` : mk.name;
     yield { kind: "progress", text: `🎛️ 桌面端模型已实测切换：${actualLabel}。\n` };
 
+    const versionDrift = checkGeminiAppVersionDrift();
+    if (versionDrift.drifted && versionDrift.warning) {
+      yield { kind: "progress", text: `${versionDrift.warning}\n` };
+    }
     const deadline = startedAt + maxWaitMs;
     // 前序批次已提交后不得再回退网页版（会重复提问）
     const failAt = (reason) =>
@@ -1108,12 +1239,46 @@ export async function* runGeminiDesktop({
           : "🚀 已在桌面端 Gemini.app 后台提交，等待回答…\n"
       };
 
+      // 第三层抗改版兜底：后台点一次「Copy response / 复制回答」按钮无损抓取官方原生 Markdown，并瞬时备份/还原用户原剪贴板
+      const tryCopyResponseFallback = async (curState, lastHeadIdx) => {
+        if (platform !== "darwin") return "";
+        const copyBtn = findReplyCopyButton(curState.els, lastHeadIdx);
+        if (!copyBtn) return "";
+        let savedClipboard = null;
+        try {
+          savedClipboard = execFileSync("pbpaste", [], { encoding: "utf8", timeout: 3_000 });
+        } catch {
+          savedClipboard = null;
+        }
+        try {
+          await press(curState, copyBtn);
+          await sleep(400, signal);
+          const copied = String(execFileSync("pbpaste", [], { encoding: "utf8", timeout: 3_000 }) || "").trim();
+          if (copied && copied !== String(savedClipboard ?? "").trim() && !DISCLAIMER_RE.test(copied)) {
+            return cleanDesktopBody(copied);
+          }
+          return "";
+        } catch {
+          return "";
+        } finally {
+          if (savedClipboard !== null) {
+            try {
+              execFileSync("pbcopy", [], { input: savedClipboard, encoding: "utf8", timeout: 3_000 });
+            } catch {
+              /* 还原尽力而为 */
+            }
+          }
+        }
+      };
+
       // 6. 轮询（生成过程中同步输出增量正文快照，支持上层真流式渲染）
       let lastProgressAt = now();
       let stableBody = "";
       let stableRounds = 0;
       let sawStop = false;
       let lastStreamedLen = 0;
+      let emptyWithActionBarRounds = 0;
+      let triedCopyFallback = false;
       for (;;) {
         await sleep(pollIntervalMs, signal);
         st = await readState();
@@ -1121,6 +1286,7 @@ export async function* runGeminiDesktop({
         if (gen) sawStop = true;
         const heads = listChatHeadings(st.els);
         const turnMounted = heads.length > baselineHeadings || Boolean(batchMarker && heads.some((h) => elLabel(h).includes(batchMarker)));
+        const lastHeadIdx = heads.length > 0 ? st.els.indexOf(heads[heads.length - 1]) : -1;
         if (gen && isLastBatch && turnMounted) {
           const liveBody = extractLatestAssistantReply(st);
           if (liveBody && liveBody.length > lastStreamedLen + 40) {
@@ -1129,7 +1295,32 @@ export async function* runGeminiDesktop({
           }
         }
         if (!gen && turnMounted) {
-          const body = extractLatestAssistantReply(st);
+          let body = extractLatestAssistantReply(st);
+          const actionBarVisible = hasReplyActionBar(st.els, lastHeadIdx);
+          if (!body && actionBarVisible) {
+            emptyWithActionBarRounds += 1;
+            if (isLastBatch && emptyWithActionBarRounds >= 2 && !triedCopyFallback) {
+              triedCopyFallback = true;
+              const copiedBody = await tryCopyResponseFallback(st, lastHeadIdx);
+              if (copiedBody) {
+                body = copiedBody;
+                yield { kind: "progress", text: "📋 桌面端常规提取未命中，已通过「Copy response」按钮无损抓取官方原生 Markdown。\n" };
+              }
+            }
+            if (!body && emptyWithActionBarRounds >= 3) {
+              const roleSummary = summarizeReplyZoneRoles(st.els, lastHeadIdx);
+              const verTag = versionDrift.currentVersion ? ` v${versionDrift.currentVersion}` : "";
+              yield {
+                kind: "result",
+                ok: false,
+                fallbackToWeb: false,
+                reason: `桌面端 Gemini.app${verTag} 已生成完毕（底部动作栏已出现），但连续 ${emptyWithActionBarRounds} 轮未能提取到正文，疑似客户端界面刚改版（已 10 秒早停熔断，避免空等 15 分钟）。回复区控件摘要：${roleSummary}`
+              };
+              return;
+            }
+          } else if (body) {
+            emptyWithActionBarRounds = 0;
+          }
           if (body) {
             if (!isLastBatch) {
               // 中间批只需确认模型已收妥（稳定 1 轮即可）
@@ -1143,6 +1334,9 @@ export async function* runGeminiDesktop({
             }
             if (stableRounds >= 2 || (sawStop && stableRounds >= 1)) {
               finished = true;
+              if (versionDrift.currentVersion) {
+                recordVerifiedGeminiAppVersion(versionDrift.currentVersion);
+              }
               yield {
                 kind: "result",
                 ok: true,
@@ -1160,6 +1354,7 @@ export async function* runGeminiDesktop({
         } else {
           stableBody = "";
           stableRounds = 0;
+          emptyWithActionBarRounds = 0;
         }
         const t = now();
         if (t >= deadline) {
