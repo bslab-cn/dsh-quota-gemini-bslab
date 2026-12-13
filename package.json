@@ -1,15 +1,15 @@
 {
-  "name": "dsh-go-effort",
+  "name": "dsh-quota-gemini-bslab",
   "version": "0.10.0",
-  "description": "Antigravity, Claude Code, Codex & Free Gemini Quota Hub for DeepSeek Harness (DSH) & DSH Go: dual-ring 5h/weekly quota & reset timer, smart reasoning-effort router, free 600K Gemini Desktop/Web dual-channel engine, remote /dsh-host ops & /md reader.",
-  "author": "dawangjiaowolaixunshan-dot",
+  "description": "Antigravity, Claude Code, Codex & Free Gemini Quota Hub for DeepSeek Harness (DSH) & DSH Go (BSLab Suite): dual-ring 5h/weekly quota & reset timer, smart reasoning-effort router, free 600K Gemini Desktop/Web engine, remote /dsh-host ops & /md reader.",
+  "author": "BSLab (dawangjiaowolaixunshan-dot) <https://bslab.cn>",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/dawangjiaowolaixunshan-dot/dsh-go-effort.git"
+    "url": "git+https://github.com/dawangjiaowolaixunshan-dot/dsh-quota-gemini-bslab.git"
   },
-  "homepage": "https://github.com/dawangjiaowolaixunshan-dot/dsh-go-effort#readme",
+  "homepage": "https://bslab.cn",
   "bugs": {
-    "url": "https://github.com/dawangjiaowolaixunshan-dot/dsh-go-effort/issues"
+    "url": "https://github.com/dawangjiaowolaixunshan-dot/dsh-quota-gemini-bslab/issues"
   },
   "type": "module",
   "main": "./index.js",
@@ -156,7 +156,8 @@
     "thinking",
     "dsh-go",
     "host-ops",
-    "remote"
+    "remote",
+    "bslab"
   ],
   "license": "MIT"
 }

@@ -1,6 +1,8 @@
-# DSH Quota & Free Gemini Hub (`dsh-go-effort` v0.10.0)
+# BSLab · DSH Quota & Free Gemini Hub (`dsh-quota-gemini-bslab` v0.10.0)
 
-> [简体中文](./README.md) | **English**
+> [简体中文](./README.md) | **English** | Website: [bslab.cn](https://bslab.cn)
+>
+> *Renamed from `dsh-go-effort` to `dsh-quota-gemini-bslab` as part of the BSLab DSH plugin suite; internal routes and DSH Go mobile integrations remain 100% compatible.*
 >
 > **Unified AI Quota Meter, Reasoning-Effort Router & Free 600K Gemini Hub for DeepSeek Harness (DSH) & DSH Go** — built for **Google Antigravity, Claude Code, OpenAI Codex, and Free Gemini**.
 
@@ -22,10 +24,10 @@
 
 ```bash
 # Install via npm (Recommended)
-dsh plugin add dsh-go-effort
+dsh plugin add dsh-quota-gemini-bslab
 
 # Or install directly from GitHub
-dsh plugin add github:dawangjiaowolaixunshan-dot/dsh-go-effort
+dsh plugin add github:dawangjiaowolaixunshan-dot/dsh-quota-gemini-bslab
 ```
 
 ---
