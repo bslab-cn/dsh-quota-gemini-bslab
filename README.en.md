@@ -1,0 +1,45 @@
+# DSH Quota & Free Gemini Hub (`dsh-go-effort` v0.10.0)
+
+> [简体中文](./README.md) | **English**
+>
+> **Unified AI Quota Meter, Reasoning-Effort Router & Free 600K Gemini Hub for DeepSeek Harness (DSH) & DSH Go** — built for **Google Antigravity, Claude Code, OpenAI Codex, and Free Gemini**.
+
+---
+
+## Why Use It
+
+| Module | What It Solves | Key Capabilities |
+| :--- | :--- | :--- |
+| **Dual-Ring 5h / Weekly Quota Meter** | 5-hour quota looks 100% full while the weekly pool is already empty | Native 18×18 concentric ring in composer (**outer = 5h, inner = weekly**), battery color thresholds, exact reset countdown popover across **Antigravity / Gemini / Claude Code / Codex / OpenAI**, plus **DSH Go** mobile sync |
+| **Smart Reasoning Effort & Cache Guard** | Burning high effort on simple prompts or breaking prompt prefix cache | One-tap `Smart Effort` (`/effort smart`) adapts effort by task complexity, prior tool errors, burn rate, and a 5-minute prefix cache-affinity guard; includes direct reasoning-effort model picker |
+| **Free 600K Gemini Desktop / Web Engine** | Long-doc reviews and deep research drain paid weekly quotas | Priority routing to official **Gemini.app Desktop** (up to 600K chars per session with 4-layer UI drift defense) with automatic fallback to **BrowserOS neo** Web Gemini; zero-dependency PDF/DOCX/XLSX/PPTX extraction, incremental streaming, and anti-refusal retry |
+| **Remote Host Maintenance (`/dsh-host`)** | Upgrading or restarting desktop DSH from mobile kills active runs | Remote status check, zero-downtime UI reload, graceful wait-for-idle restart (`restart wait`), cancel queue, and checkpoint-preserving force restart (`restart force`) |
+| **Cross-Device Slash Commands** | Fast inspection on both Desktop and DSH Go mobile | `/quota`, `/go-status`, `/effort`, `/web` (`/web-gemini`), `/dsh-host`, `/md` paginated Markdown reader, and automatic `/compact` bridge |
+
+---
+
+## Installation
+
+```bash
+# Install via npm (Recommended)
+dsh plugin add dsh-go-effort
+
+# Or install directly from GitHub
+dsh plugin add github:dawangjiaowolaixunshan-dot/dsh-go-effort
+```
+
+---
+
+## Security & Testing
+
+- **Host Connection Admission Gate**: All backend HTTP routes enforce DSH host `connection.requestRejection(req)` / `connection.admit(req)` checks (`401` / `403` on unauthorized or cross-site access).
+- **Redacted Packaging & Restart Guard**: Sensitive keys are redacted before outsourcing project context; remote maintenance blocks hard restarts while tasks are active unless explicitly forced.
+- **Run tests locally**:
+
+```bash
+npm test
+```
+
+## License
+
+MIT

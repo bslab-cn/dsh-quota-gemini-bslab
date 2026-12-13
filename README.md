@@ -1,6 +1,10 @@
-# dsh-go-effort
+# DSH Quota & Free Gemini Hub (`dsh-go-effort` v0.10.0)
 
-> **DeepSeek Harness 桌面端 & DSH Go 手机端双端效率增强插件** — 内外双环 AI 余量实时监控、配额与热缓存双感知智能思考、免费 Gemini 桌面端/网页端 60 万字符零消耗直通引擎、电脑端远程维护与长文快捷阅读。
+> **简体中文** | [English](./README.en.md)
+>
+> **面向 Antigravity、Claude Code、Codex 与 Free Gemini 的 DeepSeek Harness (DSH) & DSH Go 双端额度与算力中枢** — 内外双环 5 小时/周池余量监控与精确重置倒计时、配额与热缓存双感知智能思考路由、免费谷歌 Gemini 桌面端/网页端 60 万字符零消耗直通引擎（4 层抗改版防线）、电脑端远程维护（`/dsh-host`）与长文阅读。
+>
+> **Unified Quota Meter, Reasoning-Effort Router & Free 600K Gemini Hub for DeepSeek Harness & DSH Go** — dual-ring 5h/weekly quota for Antigravity, Claude Code, Codex & Gemini, smart effort toggle, free Gemini Desktop/Web dual-channel engine, and remote host ops.
 
 ---
 
@@ -8,9 +12,9 @@
 
 | 模块 | 解决的痛点 | 核心能力 |
 | :--- | :--- | :--- |
-| **内外双环 AI 余量徽章 + 倒计时弹窗** | 5 小时余量看着满，周池早就见底一用就撞墙 | 桌面端底栏原生 18×18 双层同心环（**外环 5 小时 / 内环周总额度**）+ 电量三色阶 + 点开看 Google/Anthropic/OpenAI 全家族双条与**精确重置倒计时**；零额外轮询透传驱动 **DSH Go 手机端同款双环** |
+| **内外双环 AI 余量徽章 + 动态多池融合（v0.10.0）** | 5 小时余量看着满，周池早就见底一用就撞墙；多账号/多工具余量分散难看 | 桌面端底栏原生 18×18 双层同心环（**外环 5 小时 / 内环周总额度**）+ 电量三色阶 + 点开看 **Antigravity / Gemini / Claude Code / Codex / OpenAI** 全家族双条与**精确重置倒计时**（独立 Claude 真余量自动去重取代）；原生接入 **DSH Go 手机端协议 v1** 绘制同款双环 |
 | **「智思」一键药丸 + 热缓存四级路由** | 简单活烧高思考浪费额度、乱切档位击穿前缀缓存 | 底栏 `智思` 开关（`/effort smart`）综合任务复杂度、上轮工具报错、**配额消耗速率**与 **5 分钟前缀热缓存粘性保护** 自动升降档；附 `★ 思考强度直选` 置顶分组 |
-| **「网页池」600K 零消耗双通道直通** | 深度调研/长文档审稿太费主池周额度、网页版又爱闷机子或拒答 | **官方桌面端 Gemini.app 优先（支持 60 万字符同会话分批投喂）+ 专属浏览器 BrowserOS neo 自动备用**；内置 PDF/Office 零依赖正文提取、L0 项目骨架脱敏打包、**6 秒思考心跳与真增量流式**、罐头拒答识别重试、续聊原网页与防爆窗命令行托管 |
+| **「网页池」600K 零消耗双通道直通（4 层抗改版防线）** | 深度调研/长文档审稿太费主池周额度、网页版又爱闷机子或拒答 | **官方桌面端 Gemini.app 优先（支持 60 万字符同会话分批投喂 + 4 层抗改版兜底）+ 专属浏览器 BrowserOS neo 自动备用**；内置 PDF/Office 零依赖正文提取、L0 项目骨架脱敏打包、**6 秒思考心跳与真增量流式**、罐头拒答识别重试、续聊原网页与防爆窗命令行托管 |
 | **电脑端 DSH 远程维护（`/dsh-host`）** | 人在外面用手机端想升级或重启电脑端，怕一重启把跑了一半的任务杀掉 | 远程检查更新、零打断软刷新界面、**不打断排队等空闲自动重启（`restart wait`）**、取消排队、以及**强制重启并断点自动续跑（`restart force`）**，与 DSH Go 手机端维护页原生联动 |
 | **双端实用斜杠工具集** | 手机端/桌面端查余量、看长文档、压缩上下文反复折腾 | 集成 `/quota`、`/go-status`、`/md`（原生排版+翻页+目录）、`/effort`、`/web`、`/dsh-host` 以及原生 `/compact` 缺失时的自动桥接 |
 

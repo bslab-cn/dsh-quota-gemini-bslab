@@ -1,7 +1,7 @@
 {
   "name": "dsh-go-effort",
   "version": "0.10.0",
-  "description": "DSH Desktop & DSH Go power-pack: composer dual-ring AI quota meter (5h outer / weekly inner + reset countdown popover), smart thinking-effort toggle & direct model picker, free Web Gemini dual-pool switcher, remote host maintenance (/dsh-host), and /md /quota /effort /go-status commands.",
+  "description": "Antigravity, Claude Code, Codex & Free Gemini Quota Hub for DeepSeek Harness (DSH) & DSH Go: dual-ring 5h/weekly quota & reset timer, smart reasoning-effort router, free 600K Gemini Desktop/Web dual-channel engine, remote /dsh-host ops & /md reader.",
   "author": "dawangjiaowolaixunshan-dot",
   "repository": {
     "type": "git",
@@ -26,6 +26,7 @@
     "cordis.patch.yml",
     "src/",
     "README.md",
+    "README.en.md",
     "LICENSE"
   ],
   "engines": {
@@ -143,13 +144,19 @@
     "dsh",
     "dsh-plugin",
     "deepseek-harness",
+    "antigravity",
+    "claude-code",
+    "codex",
+    "gemini",
+    "free-gemini",
     "quota",
-    "dual-ring",
+    "usage",
+    "balance",
     "reasoning-effort",
-    "smart-effort",
-    "web-gemini",
+    "thinking",
+    "dsh-go",
     "host-ops",
-    "dsh-go"
+    "remote"
   ],
   "license": "MIT"
 }
