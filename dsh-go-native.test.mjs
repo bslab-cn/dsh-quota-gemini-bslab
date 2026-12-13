@@ -4,6 +4,13 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { apply } from "./index.js";
+import {
+  registerGoEffortDshGoNative,
+  buildStripData,
+  buildQuotaPanelData,
+  buildQuotaPanelView,
+  buildLiveHostOpsData,
+} from "./dsh-go-native.js";
 
 function createFakeBridgeCtx({ withDshGo = true } = {}) {
   const panels = new Map();
@@ -146,4 +153,244 @@ test("dsh-go-effort registers native strip, effort cycle, quota panel, and host-
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("dsh-go-effort aligns mobile quota strip and panel with weekly-first + cooldown rules", () => {
+  const view = buildQuotaPanelView("zh-CN");
+  const metricLabels = view.children[0].children.map((m) => m.label);
+  assert.match(metricLabels[1], /周余量/);
+  assert.match(metricLabels[2], /5小时/);
+
+  // Case 1: 5h = 100% but weekly = 0% (must NOT mask weekly exhaustion with 5h 100% green)
+  const exhaustedSummary = {
+    primary: {
+      key: "google",
+      fiveHour: 100,
+      weekly: 0,
+      effectiveFiveHour: 100,
+      effectiveWeekly: 0,
+      weeklyExhausted: true,
+      inCooldown: false,
+      rateLimited: false,
+      bottleneckPercent: 0,
+      weeklyReset: "2天后重置",
+      fiveHourReset: "3小时后重置",
+    },
+    families: [
+      {
+        key: "google",
+        label: "Google (Gemini)",
+        fiveHour: 100,
+        weekly: 0,
+        effectiveFiveHour: 100,
+        effectiveWeekly: 0,
+        weeklyExhausted: true,
+      },
+    ],
+  };
+
+  const stripExhausted = buildStripData({ runtimeState: { effortOverride: "auto" }, summary: exhaustedSummary }, "zh-CN");
+  assert.equal(stripExhausted.tone, "bad");
+  assert.match(stripExhausted.text, /周 0%/);
+  assert.ok([...stripExhausted.text].length <= 24);
+
+  const panelExhausted = buildQuotaPanelData({ runtimeState: { effortOverride: "auto" }, summary: exhaustedSummary }, "zh-CN");
+  assert.equal(panelExhausted.weeklyTone, "bad");
+  assert.match(panelExhausted.routeText, /周余量仅 0%.*切勿被 5h 100% 假象误导/);
+  assert.equal(panelExhausted.families[0].tone, "bad");
+
+  // Case 2: 5h = 100%, weekly = 60%, but pool is in cooldown
+  const cooldownSummary = {
+    primary: {
+      key: "google",
+      fiveHour: 100,
+      weekly: 60,
+      effectiveFiveHour: 100,
+      effectiveWeekly: 60,
+      inCooldown: true,
+      rateLimited: true,
+      cooldownUntil: new Date(Date.now() + 10 * 60_000).toISOString(),
+      bottleneckPercent: 60,
+    },
+    families: [
+      {
+        key: "google",
+        label: "Google (Gemini)",
+        fiveHour: 100,
+        weekly: 60,
+        inCooldown: true,
+        rateLimited: true,
+        note: "冷却中（约10分后恢复）",
+      },
+    ],
+  };
+
+  const stripCooldown = buildStripData({ runtimeState: { effortOverride: "smart" }, summary: cooldownSummary }, "zh-CN");
+  assert.equal(stripCooldown.tone, "bad");
+  assert.match(stripCooldown.text, /周 60%.*冷却中/);
+  assert.ok([...stripCooldown.text].length <= 24);
+
+  const panelCooldown = buildQuotaPanelData({ runtimeState: { effortOverride: "smart" }, summary: cooldownSummary }, "zh-CN");
+  assert.equal(panelCooldown.weeklyTone, "bad");
+  assert.equal(panelCooldown.fiveHourTone, "bad");
+  assert.equal(panelCooldown.inCooldown, true);
+  assert.match(panelCooldown.weeklyDisplay, /60%/);
+  assert.match(panelCooldown.routeText, /冷却中/);
+  assert.equal(panelCooldown.families[0].tone, "bad");
+  assert.match(panelCooldown.families[0].trailing, /冷却中/);
+});
+
+test("dsh-go-effort parses pendingRestart.active accurately and guards host ops against weak-network retries", async () => {
+  // Verify pendingRestart.active contract matches host-ops.js
+  const live = buildLiveHostOpsData(
+    {
+      hostName: "mac-mini",
+      currentVersion: "0.2.2-rc.5",
+      activeSessions: { count: 2 },
+      pendingRestart: { active: true, remainingActiveCount: 2, waitedSec: 18 },
+      connectedUiClients: 1,
+    },
+    "zh-CN",
+  );
+  assert.equal(live.calloutTone, "warn");
+  assert.match(live.restartStatus, /已预约等待空闲重启.*2 任务.*18s/);
+  assert.match(live.calloutText, /排队等待 2 个在途任务/);
+
+  let now = 10_000;
+  let restartCalls = 0;
+  let reloadCalls = 0;
+  let statusCalls = 0;
+  let releaseStatus;
+  let shouldThrowStatus = false;
+
+  const host = createFakeBridgeCtx({ withDshGo: true });
+  const logs = [];
+  const bridge = registerGoEffortDshGoNative(host.ctx, {
+    runtimeState: { effortOverride: "auto" },
+    nowFn: () => now,
+    writeLog: (m, d) => logs.push([m, d]),
+    readQuotaSummary: () => ({
+      primary: { fiveHour: 90, weekly: 80 },
+      families: [],
+    }),
+    hostOps: {
+      getStatus: () => {
+        statusCalls += 1;
+        if (shouldThrowStatus) return Promise.reject(new Error("very long host error message that exceeds forty characters limit"));
+        return new Promise((resolve) => {
+          releaseStatus = () =>
+            resolve({
+              hostName: "mac-mini",
+              currentVersion: "0.2.2",
+              activeSessions: { count: 1 },
+              pendingRestart: { active: true, remainingActiveCount: 1, waitedSec: 5 },
+            });
+        });
+      },
+      triggerUiReload: () => {
+        reloadCalls += 1;
+        return { ok: true, notifiedClients: 1, message: "已向电脑端 1 个界面窗口发送刷新指令（后台在途任务不受影响）。" };
+      },
+      triggerRestart: () => {
+        restartCalls += 1;
+        return {
+          ok: true,
+          queued: true,
+          activeSessions: { count: 1 },
+          pendingRestart: { active: true, remainingActiveCount: 1, waitedSec: 0 },
+          message: "已在排队等待空闲后自动重启",
+        };
+      },
+      cancelPendingRestart: () => ({ ok: true, message: "已取消排队重启" }),
+    },
+  });
+
+  const hostPanel = host.panels.get("host-ops-panel");
+
+  // 1. Restart cooldown + requestId idempotency + immediate patch
+  const r1 = hostPanel.actions["host-restart-wait"]({ sessionId: "s1" }, { locale: "zh-CN", requestId: "req-rst-1" });
+  assert.equal(restartCalls, 1);
+  assert.match(r1.patch?.restartStatus || "", /已预约等待空闲重启/);
+  assert.ok([...r1.toast].length <= 40);
+
+  // Rapid retry within cooldown (same requestId or double tap) must NOT call triggerRestart again
+  now += 500;
+  const r2 = hostPanel.actions["host-restart-wait"]({ sessionId: "s1" }, { locale: "zh-CN", requestId: "req-rst-1" });
+  const r3 = hostPanel.actions["host-restart-wait"]({ sessionId: "s1" }, { locale: "zh-CN", requestId: "req-rst-2" });
+  assert.equal(restartCalls, 1);
+  assert.match(r3.toast, /冷却|已触发过/);
+
+  // After cooldown (3000ms) a new requestId can execute
+  now += 3_100;
+  hostPanel.actions["host-restart-wait"]({ sessionId: "s1" }, { locale: "zh-CN", requestId: "req-rst-3" });
+  assert.equal(restartCalls, 2);
+
+  // 2. Reload cooldown + toast <= 40 chars
+  const rel1 = hostPanel.actions["host-reload"]({}, { locale: "zh-CN" });
+  assert.equal(reloadCalls, 1);
+  assert.ok([...rel1.toast].length <= 40);
+  const rel2 = hostPanel.actions["host-reload"]({}, { locale: "zh-CN" });
+  assert.equal(reloadCalls, 1);
+  assert.match(rel2.toast, /勿重复/);
+
+  // 3. host-refresh single-flight in-flight lock + error isolation + <= 40 toast
+  const p1 = hostPanel.actions["host-refresh"]({ sessionId: "s1" }, { locale: "zh-CN" });
+  const p2 = hostPanel.actions["host-refresh"]({ sessionId: "s1" }, { locale: "zh-CN" });
+  const dupRes = await p2;
+  assert.equal(statusCalls, 1);
+  assert.match(dupRes.toast, /正在检查/);
+  releaseStatus();
+  const okRes = await p1;
+  assert.match(okRes.patch.restartStatus, /已预约/);
+
+  now += 1_000;
+  shouldThrowStatus = true;
+  const errRes = await hostPanel.actions["host-refresh"]({ sessionId: "s1" }, { locale: "zh-CN" });
+  assert.match(errRes.toast, /操作失败/);
+  assert.ok([...errRes.toast].length <= 40);
+
+  bridge.dispose();
+  host.dispose();
+});
+
+test("dsh-go-effort isolates malformed inputs, deduplicates identical emits, and cleans up on dispose", () => {
+  const host = createFakeBridgeCtx({ withDshGo: true });
+  const runtimeState = { effortOverride: "auto" };
+  let summaryObj = { primary: { fiveHour: 80, weekly: 50 }, families: [] };
+  let throwSummary = false;
+
+  const bridge = registerGoEffortDshGoNative(host.ctx, {
+    runtimeState,
+    readQuotaSummary: () => {
+      if (throwSummary) throw new Error("disk corrupt");
+      return summaryObj;
+    },
+  });
+
+  const stripEmits = [];
+  const offStrip = host.strips.get("quota-strip")(null, (d) => stripEmits.push(d), null);
+  assert.equal(stripEmits.length, 1);
+
+  // Identical state notifyChange must not emit duplicate snapshot
+  bridge.notifyChange();
+  assert.equal(stripEmits.length, 1);
+
+  // Malformed summary throwing error is isolated
+  throwSummary = true;
+  assert.doesNotThrow(() => bridge.notifyChange());
+  assert.equal(stripEmits.length, 2);
+
+  // Malformed event / value on select-effort does not throw
+  const quotaPanel = host.panels.get("quota-panel");
+  const badSelect = quotaPanel.actions["select-effort"](null, { value: { value: { bad: 1 } } });
+  assert.match(badSelect.toast, /不支持的思考档位/);
+
+  // Dispose stops future notifications
+  bridge.dispose();
+  throwSummary = false;
+  summaryObj = { primary: { fiveHour: 20, weekly: 10 }, families: [] };
+  bridge.notifyChange();
+  assert.equal(stripEmits.length, 2);
+  offStrip();
+  host.dispose();
 });
