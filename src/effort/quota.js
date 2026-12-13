@@ -341,7 +341,7 @@ export function createQuotaStateBus({
 
     try {
       const parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
-      if (!parsed || typeof parsed !== "object") {
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
         throw new Error("invalid json root");
       }
       fileCache.set(filePath, {
