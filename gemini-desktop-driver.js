@@ -283,16 +283,33 @@ function runCmd(execFileSyncFn, cmd, args, extra = {}) {
   return typeof out === "string" ? out : String(out ?? "");
 }
 
+function isSafeCliPath(filePath) {
+  return typeof filePath === "string" && filePath.length > 0 && !filePath.includes("\0") && !filePath.startsWith("-");
+}
+
+function isSafeZipEntry(entry) {
+  return (
+    typeof entry === "string" &&
+    entry.length > 0 &&
+    !entry.startsWith("-") &&
+    !entry.startsWith("/") &&
+    !entry.includes("..") &&
+    !/[\0*?[\]]/.test(entry)
+  );
+}
+
 function unzipList(filePath, execFileSyncFn) {
-  return runCmd(execFileSyncFn, "/usr/bin/unzip", ["-Z1", filePath])
+  if (!isSafeCliPath(filePath)) return [];
+  return runCmd(execFileSyncFn, "/usr/bin/unzip", ["-Z1", "--", filePath])
     .split(/\r?\n/)
     .map((s) => s.trim())
-    .filter(Boolean);
+    .filter((s) => isSafeZipEntry(s));
 }
 
 function unzipRead(filePath, entry, execFileSyncFn) {
+  if (!isSafeCliPath(filePath) || !isSafeZipEntry(entry)) return "";
   try {
-    return runCmd(execFileSyncFn, "/usr/bin/unzip", ["-p", filePath, entry]);
+    return runCmd(execFileSyncFn, "/usr/bin/unzip", ["-p", "--", filePath, entry]);
   } catch {
     return "";
   }
@@ -320,20 +337,24 @@ function extractDocxLocal(filePath, execFileSyncFn) {
   } catch {
     /* 兜底 */
   }
-  try {
-    return tidyText(runCmd(execFileSyncFn, "/usr/bin/textutil", ["-convert", "txt", "-stdout", filePath]));
-  } catch {
-    return "";
+  if (isSafeCliPath(filePath)) {
+    try {
+      return tidyText(runCmd(execFileSyncFn, "/usr/bin/textutil", ["-convert", "txt", "-stdout", "--", filePath]));
+    } catch {
+      return "";
+    }
   }
+  return "";
 }
 
 /** .docx 复用 docxFn（默认本模块实现）；.doc / .rtf 走 macOS 自带 textutil。失败返回空串。 */
 export function extractWordOrRtfText(filePath, { execFileSyncFn, docxFn } = {}) {
+  if (!isSafeCliPath(filePath)) return "";
   const ext = path.extname(String(filePath || "")).toLowerCase();
   try {
     if (ext === ".docx") return docxFn ? String(docxFn(filePath) || "") : extractDocxLocal(filePath, execFileSyncFn);
     if (ext === ".doc" || ext === ".rtf") {
-      return tidyText(runCmd(execFileSyncFn, "/usr/bin/textutil", ["-convert", "txt", "-stdout", filePath]));
+      return tidyText(runCmd(execFileSyncFn, "/usr/bin/textutil", ["-convert", "txt", "-stdout", "--", filePath]));
     }
   } catch {
     /* 安全兜底 */
@@ -373,7 +394,9 @@ export function extractXlsxText(filePath, { execFileSyncFn } = {}) {
       let target = attrOf(m[1], "Target");
       if (!id || !target) continue;
       target = target.startsWith("/") ? target.replace(/^\/+/, "") : path.posix.normalize(`xl/${target}`);
-      relTarget.set(id, target);
+      if (isSafeZipEntry(target)) {
+        relTarget.set(id, target);
+      }
     }
     const sheets = [];
     for (const m of wbXml.matchAll(/<sheet\b([^>]*?)\/?>/g)) {

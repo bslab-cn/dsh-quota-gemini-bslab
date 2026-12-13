@@ -24,18 +24,62 @@ export function resolveBrowserOsMcpUrl(mcpConfigPath = path.join(os.homedir(), "
   return DEFAULT_MCP_URL;
 }
 
+function isBlockedSensitiveMentionedPath(targetPath) {
+  if (typeof targetPath !== "string" || !targetPath || targetPath.includes("\0")) return true;
+  const norm = path.resolve(targetPath).replace(/\\/g, "/");
+  const lower = norm.toLowerCase();
+  const home = os.homedir().replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+  for (const prefix of [
+    `${home}/.ssh`,
+    `${home}/.aws`,
+    `${home}/.gnupg`,
+    `${home}/.kube`,
+    `${home}/.dsh/agy-accounts`,
+    `${home}/.dsh/auth`,
+    `${home}/library/keychains`,
+  ]) {
+    if (lower === prefix || lower.startsWith(`${prefix}/`)) return true;
+  }
+  if (/\/(?:\.ssh|\.aws|\.gnupg|\.kube)(?:\/|$)/i.test(norm)) return true;
+  if (/^\/(?:private\/)?etc\/(?:shadow|master\.passwd|sudoers|passwd)(?:\/|$)/i.test(norm)) return true;
+  const base = path.basename(norm);
+  const lowerBase = base.toLowerCase();
+  if (lowerBase === ".credentials.yaml" || lowerBase === ".credentials.yml") return true;
+  if (isSensitiveFilename(base)) return true;
+  return false;
+}
+
 export function extractMentionedPaths(text, cwd) {
   if (!text || !cwd) return [];
   const found = [];
   const seen = new Set();
+  let realCwd = "";
+  try {
+    realCwd = fs.realpathSync(cwd);
+  } catch {
+    realCwd = path.resolve(cwd);
+  }
   const re = /@([^\s,;，；、()（）[\]【】"'<>]+)/g;
   let m;
   while ((m = re.exec(text)) !== null) {
     const raw = m[1].replace(/[.,:;!?。，：；！？]+$/, "");
-    if (!raw || raw.startsWith("@")) continue;
-    const candidate = path.isAbsolute(raw) ? raw : path.resolve(cwd, raw);
-    if (fs.existsSync(candidate) && !seen.has(candidate)) {
-      seen.add(candidate);
+    if (!raw || raw.startsWith("@") || raw.includes("\0")) continue;
+    const isAbs = path.isAbsolute(raw);
+    const candidate = isAbs ? path.resolve(raw) : path.resolve(cwd, raw);
+    if (isBlockedSensitiveMentionedPath(candidate) || !fs.existsSync(candidate)) continue;
+    let realCandidate = candidate;
+    try {
+      realCandidate = fs.realpathSync(candidate);
+    } catch {
+      continue;
+    }
+    if (isBlockedSensitiveMentionedPath(realCandidate)) continue;
+    if (!isAbs) {
+      const rel = path.relative(realCwd, realCandidate);
+      if (rel.startsWith("..") || path.isAbsolute(rel)) continue;
+    }
+    if (!seen.has(realCandidate)) {
+      seen.add(realCandidate);
       found.push(candidate);
     }
   }

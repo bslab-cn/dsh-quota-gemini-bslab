@@ -405,6 +405,26 @@ function shellQuote(value) {
   return `'${String(value).replace(/'/g, `'\\''`)}'`;
 }
 
+function escapeAppleScriptString(value) {
+  return String(value).replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+}
+
+function isAllowedHostOpsOrigin(req) {
+  const secFetchSite = String(req?.headers?.["sec-fetch-site"] || "").trim().toLowerCase();
+  if (secFetchSite === "cross-site") return false;
+  const origin = req?.headers?.origin;
+  if (!origin) return true;
+  if (origin === "null") return false;
+  if (origin.startsWith("dsh-app://")) return true;
+  try {
+    const parsed = new URL(origin);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+    return parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1" || parsed.hostname === "::1" || parsed.hostname === "[::1]";
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Build a detached shell script that gracefully quits DeepSeek Harness and
  * reliably relaunches it (with a second verification pass to avoid stranding).
@@ -417,13 +437,26 @@ export function buildDetachedRestartScript({
   relaunchPauseSec = 1.5,
   verifyDelaySec = 5
 } = {}) {
-  const qPath = shellQuote(appPath);
-  const qName = shellQuote(appName);
+  const rawAppPath = String(appPath ?? "").trim();
+  if (!rawAppPath || rawAppPath.startsWith("-") || /[\0\r\n]/.test(rawAppPath)) {
+    throw new Error("非法的重启应用路径");
+  }
+  const rawAppName = String(appName ?? "").trim();
+  if (!rawAppName || rawAppName.startsWith("-") || /[\0\r\n]/.test(rawAppName)) {
+    throw new Error("非法的重启应用名称");
+  }
+  const safeDelay = Math.min(60, Math.max(0.1, Number.isFinite(Number(delaySec)) ? Number(delaySec) : 1));
+  const safeQuitWait = Math.min(120, Math.max(1, Math.round(Number.isFinite(Number(quitWaitHalfSecs)) ? Number(quitWaitHalfSecs) : 16)));
+  const safeRelaunchPause = Math.min(60, Math.max(0.1, Number.isFinite(Number(relaunchPauseSec)) ? Number(relaunchPauseSec) : 1.5));
+  const safeVerifyDelay = Math.min(60, Math.max(0.1, Number.isFinite(Number(verifyDelaySec)) ? Number(verifyDelaySec) : 5));
+  const qPath = shellQuote(rawAppPath);
+  const qName = shellQuote(rawAppName);
+  const appleScriptName = escapeAppleScriptString(rawAppName);
   return [
-    `sleep ${Number(delaySec) || 1}`,
-    `osascript -e ${shellQuote(`tell application "${appName}" to quit`)} >/dev/null 2>&1 || true`,
+    `sleep ${safeDelay}`,
+    `osascript -e ${shellQuote(`tell application "${appleScriptName}" to quit`)} >/dev/null 2>&1 || true`,
     `i=0`,
-    `while [ "$i" -lt ${Number(quitWaitHalfSecs) || 16} ]; do`,
+    `while [ "$i" -lt ${safeQuitWait} ]; do`,
     `  pgrep -x ${qName} >/dev/null 2>&1 || break`,
     `  sleep 0.5`,
     `  i=$((i+1))`,
@@ -432,9 +465,9 @@ export function buildDetachedRestartScript({
     `  pkill -TERM -x ${qName} >/dev/null 2>&1 || true`,
     `  sleep 2`,
     `fi`,
-    `sleep ${Number(relaunchPauseSec) || 1.5}`,
+    `sleep ${safeRelaunchPause}`,
     `open -a ${qPath} >/dev/null 2>&1 || true`,
-    `sleep ${Number(verifyDelaySec) || 5}`,
+    `sleep ${safeVerifyDelay}`,
     `if ! pgrep -x ${qName} >/dev/null 2>&1; then`,
     `  open -a ${qPath} >/dev/null 2>&1 || true`,
     `fi`
@@ -445,25 +478,37 @@ function readJsonBody(req, maxBytes = 64 * 1024) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let total = 0;
+    let settled = false;
+    const fail = (message, status) => {
+      if (settled) return;
+      settled = true;
+      const err = new Error(message);
+      err.status = status;
+      reject(err);
+    };
     req.on("data", (chunk) => {
-      total += chunk.length;
+      if (settled) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), "utf8");
+      total += buf.length;
       if (total > maxBytes) {
-        reject(new Error("Request body too large"));
-        req.destroy();
+        fail("Request body too large", 413);
+        try { req.destroy?.(); } catch {}
         return;
       }
-      chunks.push(chunk);
+      chunks.push(buf);
     });
     req.on("end", () => {
+      if (settled) return;
+      settled = true;
       const raw = Buffer.concat(chunks).toString("utf8").trim();
       if (!raw) return resolve({});
       try {
         resolve(JSON.parse(raw));
       } catch (err) {
-        reject(new Error(`Invalid JSON: ${err.message}`));
+        fail(`Invalid JSON: ${err.message}`, 400);
       }
     });
-    req.on("error", reject);
+    req.on("error", (err) => fail(err instanceof Error ? err.message : "Read failed", 400));
   });
 }
 
@@ -471,6 +516,7 @@ function sendJson(res, status, payload) {
   const body = JSON.stringify(payload);
   res.writeHead(status, {
     "content-type": "application/json; charset=utf-8",
+    "x-content-type-options": "nosniff",
     "cache-control": "no-store"
   });
   res.end(body);
@@ -905,8 +951,15 @@ export function createHostOpsController({
   }
 
   function handleReloadStream(req, res) {
+    if ((req.method || "GET").toUpperCase() !== "GET") {
+      return sendJson(res, 405, { ok: false, message: "仅支持 GET 请求" });
+    }
+    if (!isAllowedHostOpsOrigin(req)) {
+      return sendJson(res, 403, { ok: false, message: "拒绝跨站访问" });
+    }
     res.writeHead(200, {
       "content-type": "text/event-stream; charset=utf-8",
+      "x-content-type-options": "nosniff",
       "cache-control": "no-cache, no-transform",
       connection: "keep-alive"
     });
@@ -929,6 +982,9 @@ export function createHostOpsController({
 
   async function handleHttpRequest(req, res) {
     try {
+      if (!isAllowedHostOpsOrigin(req)) {
+        return sendJson(res, 403, { ok: false, message: "拒绝跨站访问" });
+      }
       const method = String(req.method ?? "GET").toUpperCase();
       if (method === "GET") {
         const url = new URL(req.url || "/", "http://localhost");
@@ -968,7 +1024,7 @@ export function createHostOpsController({
       return sendJson(res, 405, { ok: false, message: "仅支持 GET / POST" });
     } catch (err) {
       writeLog("host-ops HTTP error", String(err?.message || err));
-      return sendJson(res, 500, { ok: false, message: String(err?.message || err) });
+      return sendJson(res, err?.status || 500, { ok: false, message: String(err?.message || err) });
     }
   }
 

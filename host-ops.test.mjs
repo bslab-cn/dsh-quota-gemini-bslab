@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { Readable } from "node:stream";
 
 import {
   compareVersions,
@@ -138,6 +139,7 @@ test("createHostOpsController blocks restart when sessions active unless forced,
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
 
+
 test("drain restart waits for active sessions to finish plus quiet window, and supports cancellation", async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-host-drain-"));
   const fakeApp = path.join(tmpDir, "DeepSeek Harness.app");
@@ -208,6 +210,7 @@ test("drain restart waits for active sessions to finish plus quiet window, and s
   controller.dispose();
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
+
 
 test("force restart writes checkpoint and new boot auto-resumes interrupted sessions exactly once", async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-host-resume-"));
@@ -345,4 +348,57 @@ test("createHostOpsController deduplicates concurrent update checks and expires 
 
   controller.dispose();
   fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test("第7轮安全攻防：host-ops AppleScript注入防御、Origin:null 拒止与 413 请求体上限", async () => {
+  assert.throws(
+    () => buildDetachedRestartScript({ appPath: "-evil.app" }),
+    /非法的重启应用路径/,
+  );
+  assert.throws(
+    () => buildDetachedRestartScript({ appName: "Evil\nApp" }),
+    /非法的重启应用名称/,
+  );
+  const escapedScript = buildDetachedRestartScript({
+    appPath: "/Applications/DeepSeek Harness.app",
+    appName: 'App" & do shell script "id',
+  });
+  assert.match(escapedScript, /tell application "App\\" & do shell script \\"id" to quit/);
+
+  const ctrl = createHostOpsController({ resumeBootDelayMs: -1 });
+  try {
+    const makeRes = () => {
+      const out = { status: 0, headers: {}, body: "" };
+      return {
+        out,
+        writeHead(s, h) { out.status = s; out.headers = h || {}; },
+        end(b) { out.body = String(b || ""); },
+      };
+    };
+
+    const r403 = makeRes();
+    await ctrl.handleHttpRequest(
+      { method: "POST", url: "/api/dsh-go-effort/host-ops", headers: { origin: "null" } },
+      r403,
+    );
+    assert.equal(r403.out.status, 403);
+    assert.equal(r403.out.headers["x-content-type-options"], "nosniff");
+
+    const rStream403 = makeRes();
+    ctrl.handleReloadStream(
+      { method: "GET", url: "/api/dsh-go-effort/host-ops/stream", headers: { "sec-fetch-site": "cross-site" } },
+      rStream403,
+    );
+    assert.equal(rStream403.out.status, 403);
+
+    const bigReq = Readable.from([JSON.stringify({ action: "reload", reason: "a".repeat(70 * 1024) })]);
+    bigReq.method = "POST";
+    bigReq.url = "/api/dsh-go-effort/host-ops";
+    bigReq.headers = { origin: "http://127.0.0.1:3000" };
+    const r413 = makeRes();
+    await ctrl.handleHttpRequest(bigReq, r413);
+    assert.equal(r413.out.status, 413);
+  } finally {
+    ctrl.dispose();
+  }
 });

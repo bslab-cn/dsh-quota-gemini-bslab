@@ -102,8 +102,11 @@ function decodeXmlEntities(s) {
 }
 
 export function extractDocxText(filePath) {
+  if (typeof filePath !== "string" || !filePath || filePath.includes("\0") || filePath.startsWith("-")) {
+    return "";
+  }
   try {
-    const xml = execFileSync("unzip", ["-p", filePath, "word/document.xml"], {
+    const xml = execFileSync("unzip", ["-p", "--", filePath, "word/document.xml"], {
       encoding: "utf8",
       maxBuffer: 12 * 1024 * 1024,
       stdio: ["ignore", "pipe", "ignore"]
@@ -127,7 +130,7 @@ export function extractDocxText(filePath) {
     // Fallback to macOS textutil
   }
   try {
-    const txt = execFileSync("textutil", ["-convert", "txt", "-stdout", filePath], {
+    const txt = execFileSync("textutil", ["-convert", "txt", "-stdout", "--", filePath], {
       encoding: "utf8",
       maxBuffer: 12 * 1024 * 1024,
       stdio: ["ignore", "pipe", "ignore"]

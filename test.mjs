@@ -5,6 +5,7 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import vm from "node:vm";
 // 单测默认钉死网页通道，绝不误触本机真实的 Gemini.app；双通道用例显式传 transport 并注入 mock
@@ -14,10 +15,12 @@ import {
   apply,
   checkDshConnectionRejection,
   guardDshRouteHandler,
+  isAllowedOrigin,
   encodeEffortModelId,
   decodeEffortModelId,
   formatEffortLabel,
   handleMdCommand,
+  handleEffortModeHttpRequest,
   readAgyPoolQuotaSummary,
   formatQuotaMarkdown,
   formatCacheWarmthStatus,
@@ -4035,5 +4038,123 @@ test("第2轮：client.js 轮询单飞、并发乱序防覆盖、切后台静默
   assert.equal(slotDisposeSpy.count, 4, "{ dispose } 对象形式插槽句柄也必须被清理");
   assert.equal(esClosed, true);
   assert.equal(esRemoved, true);
+});
+
+import {
+  extractWordOrRtfText
+} from "./gemini-desktop-driver.js";
+import {
+  extractMentionedPaths
+} from "./src/outsource/prompt-and-redact.js";
+
+test("第7轮安全攻防：/md 严格限制 .md 与拦截软链/敏感文件、HTTP 路由 Origin:null 拒止与 413 载荷护栏、CLI -- 参数防护", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "dge-sec-r7-"));
+  try {
+    // 1. /md 拒绝读取非 .md 文件（.credentials.yaml / .env / .json）、NUL 字节、软链逃逸与超大文件
+    const dshSub = path.join(tmp, ".dsh");
+    fs.mkdirSync(dshSub, { recursive: true });
+    const credFile = path.join(dshSub, ".credentials.yaml");
+    fs.writeFileSync(credFile, "token: top-secret\n", "utf8");
+    const envFile = path.join(tmp, ".env");
+    fs.writeFileSync(envFile, "API_KEY=sk-123456\n", "utf8");
+    const outsideMd = path.join(os.tmpdir(), `outside-r7-${Date.now()}.md`);
+    fs.writeFileSync(outsideMd, "# Outside secret", "utf8");
+    const symlinkMd = path.join(tmp, "link.md");
+    fs.symlinkSync(outsideMd, symlinkMd);
+    const okMd = path.join(tmp, "guide.md");
+    fs.writeFileSync(okMd, "# 正常文档\n内容正常", "utf8");
+
+    const mdState = {};
+    assert.equal(handleMdCommand(".dsh/.credentials.yaml", [tmp], mdState).kind, "error");
+    assert.equal(handleMdCommand(".env", [tmp], mdState).kind, "error");
+    assert.equal(handleMdCommand("link.md", [tmp], mdState).kind, "error");
+    assert.equal(handleMdCommand("guide.md\0.txt", [tmp], mdState).kind, "error");
+    assert.equal(handleMdCommand("../etc/passwd", [tmp], mdState).kind, "error");
+    const okRes = handleMdCommand("guide.md", [tmp], mdState);
+    assert.equal(okRes.kind, "success");
+    assert.match(okRes.text, /正常文档/);
+    fs.rmSync(outsideMd, { force: true });
+
+    // 2. Origin: null / Sec-Fetch-Site: cross-site 在 effort / quota / outsource 全路由返回 403 + nosniff
+    assert.equal(isAllowedOrigin({ headers: { origin: "null" } }), false);
+    assert.equal(isAllowedOrigin({ headers: { "sec-fetch-site": "cross-site" } }), false);
+    assert.equal(isAllowedOrigin({ headers: { origin: "https://evil.example" } }), false);
+    assert.equal(isAllowedOrigin({ headers: { origin: "http://127.0.0.1:4200" } }), true);
+
+    const makeRes = () => {
+      const out = { status: 0, headers: {}, body: "" };
+      return {
+        out,
+        writeHead(s, h) { out.status = s; out.headers = h || {}; },
+        end(b) { out.body = String(b || ""); },
+      };
+    };
+
+    const rEffort403 = makeRes();
+    await handleEffortModeHttpRequest(
+      { method: "POST", url: "/api/dsh-go-effort/effort-mode", headers: { origin: "null" } },
+      rEffort403,
+      { effortOverride: "auto" },
+    );
+    assert.equal(rEffort403.out.status, 403);
+    assert.equal(rEffort403.out.headers["x-content-type-options"], "nosniff");
+
+    const rQuota403 = makeRes();
+    await handleQuotaHttpRequest(
+      { method: "GET", url: QUOTA_API_PATH, headers: { "sec-fetch-site": "cross-site" } },
+      rQuota403,
+      {},
+    );
+    assert.equal(rQuota403.out.status, 403);
+
+    const store = createOutsourceStore({ persistFile: path.join(tmp, "outsource.json") });
+    const rOut403 = makeRes();
+    await handleOutsourceHttpRequest(
+      { method: "POST", url: "/api/dsh-go-effort/outsource", headers: { origin: "null" } },
+      rOut403,
+      store,
+    );
+    assert.equal(rOut403.out.status, 403);
+
+    // 3. 超大 POST 请求体返回 413 Payload Too Large
+    const bigEffortReq = Readable.from([JSON.stringify({ mode: "smart", pad: "x".repeat(20 * 1024) })]);
+    bigEffortReq.method = "POST";
+    bigEffortReq.url = "/api/dsh-go-effort/effort-mode";
+    bigEffortReq.headers = { origin: "http://127.0.0.1:4200" };
+    const rEffort413 = makeRes();
+    await handleEffortModeHttpRequest(bigEffortReq, rEffort413, { effortOverride: "auto" });
+    assert.equal(rEffort413.out.status, 413);
+
+    const bigOutReq = Readable.from([JSON.stringify({ enabled: true, pad: "y".repeat(70 * 1024) })]);
+    bigOutReq.method = "POST";
+    bigOutReq.url = "/api/dsh-go-effort/outsource";
+    bigOutReq.headers = { origin: "http://127.0.0.1:4200" };
+    const rOut413 = makeRes();
+    await handleOutsourceHttpRequest(bigOutReq, rOut413, store);
+    assert.equal(rOut413.out.status, 413);
+
+    // 4. unzip / textutil 拒绝 - 开头参数注入并强制传 --
+    let recordedArgs = null;
+    assert.equal(
+      extractWordOrRtfText("-evil.rtf", {
+        execFileSyncFn: (_cmd, args) => { recordedArgs = args; return "bad"; },
+      }),
+      "",
+    );
+    assert.equal(recordedArgs, null);
+    const goodTxt = extractWordOrRtfText("/tmp/good.rtf", {
+      execFileSyncFn: (_cmd, args) => { recordedArgs = args; return "ok text"; },
+    });
+    assert.equal(goodTxt, "ok text");
+    assert.equal(recordedArgs[3], "--");
+
+    // 5. extractMentionedPaths 过滤敏感凭据与越界软链
+    const safeFile = path.join(tmp, "app.js");
+    fs.writeFileSync(safeFile, "console.log(1);", "utf8");
+    const mentioned = extractMentionedPaths(`请看 @app.js 和 @.env 和 @.dsh/.credentials.yaml`, tmp);
+    assert.deepEqual(mentioned, [safeFile]);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });
 

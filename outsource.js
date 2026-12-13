@@ -1130,34 +1130,63 @@ function sendJson(res, status, data) {
   const body = JSON.stringify(data);
   res.writeHead(status, {
     "content-type": "application/json; charset=utf-8",
+    "x-content-type-options": "nosniff",
     "cache-control": "no-store"
   });
   res.end(body);
+}
+
+function isAllowedOutsourceOrigin(req) {
+  const secFetchSite = String(req?.headers?.["sec-fetch-site"] || "").trim().toLowerCase();
+  if (secFetchSite === "cross-site") return false;
+  const origin = req?.headers?.origin;
+  if (!origin) return true;
+  if (origin === "null") return false;
+  if (origin.startsWith("dsh-app://")) return true;
+  try {
+    const parsed = new URL(origin);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+    return parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1" || parsed.hostname === "::1" || parsed.hostname === "[::1]";
+  } catch {
+    return false;
+  }
 }
 
 function readJsonBody(req, maxBytes = 64 * 1024) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let size = 0;
+    let settled = false;
+    const fail = (message, status) => {
+      if (settled) return;
+      settled = true;
+      const err = new Error(message);
+      err.status = status;
+      reject(err);
+    };
     req.on("data", (chunk) => {
-      size += chunk.length;
+      if (settled) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), "utf8");
+      size += buf.length;
       if (size > maxBytes) {
-        reject(new Error("request body too large"));
-        req.destroy();
+        fail("request body too large", 413);
+        try { req.destroy?.(); } catch {}
         return;
       }
-      chunks.push(chunk);
+      chunks.push(buf);
     });
     req.on("end", () => {
+      if (settled) return;
+      settled = true;
       const raw = Buffer.concat(chunks).toString("utf8").trim();
       if (!raw) return resolve({});
       try {
         resolve(JSON.parse(raw));
       } catch {
-        reject(new Error("invalid JSON body"));
+        fail("invalid JSON body", 400);
       }
     });
-    req.on("error", reject);
+    req.on("error", (err) => fail(err instanceof Error ? err.message : "read request failed", 400));
   });
 }
 
@@ -1227,6 +1256,9 @@ function buildApiPayload(sessionId, state, browser, latestSummary = null, extra 
 
 export async function handleOutsourceHttpRequest(req, res, store, writeLog = () => {}, extra = {}) {
   try {
+    if (!isAllowedOutsourceOrigin(req)) {
+      return sendJson(res, 403, { ok: false, error: "forbidden cross-origin request" });
+    }
     const method = String(req.method || "GET").toUpperCase();
     const parsedUrl = new URL(req.url || OUTSOURCE_API_PATH, "http://127.0.0.1");
 
@@ -1305,7 +1337,7 @@ export async function handleOutsourceHttpRequest(req, res, store, writeLog = () 
     return sendJson(res, 405, { ok: false, error: `Method ${method} not allowed` });
   } catch (err) {
     writeLog("outsource HTTP error", String(err));
-    return sendJson(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
+    return sendJson(res, err?.status || 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
   }
 }
 
