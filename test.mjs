@@ -4192,4 +4192,22 @@ test("v3.0 防拒答护栏同步：本地写盘动作词柔化改写与长篇礼
   assert.equal(isGenericWebGeminiRefusal(realTechnicalReview), false);
 });
 
+test("网页端实时思考过程自动展开与增量同步脚本契约校验", async () => {
+  const { buildPollAndExtractRunCode } = await import("./src/outsource/browser-mcp.js");
+  const code = buildPollAndExtractRunCode({
+    pageId: 12,
+    baselineCount: 0,
+    maxWaitMs: 30_000,
+    streamChunkMs: 2_000,
+    lastReportedLen: 0,
+    lastThought: "",
+    lastThoughtLen: 128
+  });
+  assert.match(code, /dgeThoughtExpanded/);
+  assert.match(code, /thoughtFull/);
+  assert.match(code, /"lastThoughtLen":128/);
+  assert.match(code, /显示思路|Show thinking/);
+});
+
+
 

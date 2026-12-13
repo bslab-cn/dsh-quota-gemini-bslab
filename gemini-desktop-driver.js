@@ -828,12 +828,13 @@ export async function* runGeminiDesktop({
     }
     return normalizeWindowState(raw);
   };
-  // 点击：界面动画期间令牌可能被拒（element_outside_target_window 等），重读最新快照按「角色+标题」重新定位后重试
+  // 点击：界面动画或多屏切换期间令牌可能被拒（element_outside_target_window / AXPress -25205 等），重读最新快照按「角色+标题（含模糊回退）」重新定位后重试
   const press = async (st, el) => {
     if (!el?.element_token) throw new Error("控件缺少 element_token");
     let target = el;
     let lastErr = null;
-    for (let attempt = 0; attempt < 3; attempt++) {
+    const origNormLabel = elLabel(el).replace(/\s+/g, "").toLowerCase();
+    for (let attempt = 0; attempt < 4; attempt++) {
       try {
         const res = await cua("click", { element_token: target.element_token, delivery_mode: "background" }, { timeoutMs: 20_000 });
         if (res?.effect === "refused" || res?.status === "refused") throw new Error(`点击被拒：${res?.code || res?.refusal?.code || "未知"}`);
@@ -841,12 +842,27 @@ export async function* runGeminiDesktop({
       } catch (err) {
         if (signal?.aborted && !cleaning) throw err;
         lastErr = err;
-        await sleep(900);
+        const errMsg = err instanceof Error ? err.message : String(err);
+        const isAxCannotComplete = /-25205|kAXErrorCannotComplete/i.test(errMsg);
+        await sleep(isAxCannotComplete ? 1100 : 900);
         const fresh = await readState();
-        const again = fresh.els.find((e) => e.role === el.role && elLabel(e) === elLabel(el) && e.element_token);
+        const again =
+          fresh.els.find((e) => e.role === el.role && elLabel(e) === elLabel(el) && e.element_token) ||
+          (origNormLabel
+            ? fresh.els.find(
+                (e) =>
+                  e.role === el.role &&
+                  e.element_token &&
+                  elLabel(e).replace(/\s+/g, "").toLowerCase() === origNormLabel
+              )
+            : null);
         if (!again) break;
         target = again;
       }
+    }
+    const finalMsg = lastErr instanceof Error ? lastErr.message : String(lastErr || "点击失败");
+    if (/-25205|kAXErrorCannotComplete/i.test(finalMsg)) {
+      throw new Error(`${finalMsg}（多屏/副屏挂起或窗口最小化时 macOS 后台 AXPress 可能被系统拒绝，将自动回退网页版）`);
     }
     throw lastErr || new Error("点击失败");
   };

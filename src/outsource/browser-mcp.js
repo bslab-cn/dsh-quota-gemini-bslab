@@ -842,6 +842,7 @@ export function buildPollAndExtractRunCode({
   streamChunkMs = 0,
   lastReportedLen = 0,
   lastThought = "",
+  lastThoughtLen = 0,
   preferNativeCopy = true
 }) {
   const argJson = JSON.stringify({
@@ -851,6 +852,7 @@ export function buildPollAndExtractRunCode({
     streamChunkMs: Math.max(0, Number(streamChunkMs) || 0),
     lastReportedLen: Math.max(0, Number(lastReportedLen) || 0),
     lastThought: String(lastThought || ""),
+    lastThoughtLen: Math.max(0, Number(lastThoughtLen) || 0),
     preferNativeCopy: Boolean(preferNativeCopy),
     resultBegin: RESULT_BEGIN,
     resultEnd: RESULT_END
@@ -1120,11 +1122,41 @@ export function buildPollAndExtractRunCode({
           };
 
           const text = toCleanMarkdown(panel);
+          let thoughtFull = "";
           let thoughtPreview = "";
           if (lastModelResp && typeof lastModelResp.querySelector === "function") {
-            const thoughtEl = lastModelResp.querySelector("model-thoughts, .thoughts-header, [data-test-id*='thought'], [aria-label*='思考']");
-            if (thoughtEl) {
-              thoughtPreview = (thoughtEl.innerText || "").replace(/\s+/g, " ").trim().slice(0, 120);
+            const thoughtsRoot = lastModelResp.querySelector("model-thoughts, [data-test-id*='thought'], [class*='thoughts-container']");
+            if (thoughtsRoot) {
+              // Auto-expand collapsed thinking panel once per model-response so live thoughts stream into DSH
+              const expandBtn = Array.from(thoughtsRoot.querySelectorAll("button")).find((b) => {
+                if (!b || b.disabled || b.offsetParent === null) return false;
+                const ariaExp = b.getAttribute("aria-expanded");
+                const lbl = ((b.innerText || "") + " " + (b.getAttribute("aria-label") || "")).trim();
+                if (ariaExp === "false") return true;
+                return /^(?:显示思路|展开思路|查看思路|Show thinking|View thinking)$/i.test(lbl);
+              });
+              if (expandBtn && thoughtsRoot.dataset && thoughtsRoot.dataset.dgeThoughtExpanded !== "1") {
+                try {
+                  thoughtsRoot.dataset.dgeThoughtExpanded = "1";
+                  expandBtn.click();
+                } catch {}
+              }
+              const bodyEl =
+                thoughtsRoot.querySelector(".thoughts-content, [class*='thought-content'], [class*='thoughts-body'], .markdown") ||
+                thoughtsRoot;
+              const rawThought = String(bodyEl.innerText || "")
+                .replace(/\r\n/g, "\n")
+                .split("\n")
+                .filter((ln) => {
+                  const t = ln.trim();
+                  return t && !/^(?:显示思路|隐藏思路|展开思路|收起思路|思路|Show thinking|Hide thinking|Thinking)$/i.test(t);
+                })
+                .join("\n")
+                .trim();
+              if (rawThought) {
+                thoughtFull = rawThought.slice(0, 24000);
+                thoughtPreview = rawThought.slice(-120).replace(/\s+/g, " ").trim();
+              }
             }
           }
           const hasNewTurnContainer =
@@ -1182,6 +1214,7 @@ export function buildPollAndExtractRunCode({
             url,
             isGenerating: isStopVisible,
             thinkingActive,
+            thoughtFull,
             thoughtPreview,
             stuckSearching,
             errorBanner,
@@ -1281,18 +1314,21 @@ export function buildPollAndExtractRunCode({
               url: st.url || "",
               isGenerating: Boolean(st.isGenerating),
               thinkingActive: Boolean(st.thinkingActive),
+              thoughtFull: String(st.thoughtFull || ""),
               thoughtPreview: String(st.thoughtPreview || ""),
               partialLen: curText.length,
               partialText: curText
             });
           }
-          // During deep thinking before prose starts, return live thought updates every ~6s instead of blocking 42s
+          // During deep thinking before prose starts, stream incremental thought updates every ~2-6s instead of blocking 42s
+          const curThoughtFull = String(st.thoughtFull || "").trim();
           const curThought = String(st.thoughtPreview || "").trim();
+          const thoughtGrew = curThoughtFull.length > ARG.lastThoughtLen + 12;
           if (
             ARG.streamChunkMs > 0 &&
             curText.length === 0 &&
             st.isGenerating &&
-            ((curThought && curThought !== ARG.lastThought && elapsed >= 1500) || elapsed >= 6000)
+            ((thoughtGrew && elapsed >= 1500) || (curThought && curThought !== ARG.lastThought && elapsed >= 1500) || elapsed >= 6000)
           ) {
             return pack({
               ok: true,
@@ -1303,6 +1339,7 @@ export function buildPollAndExtractRunCode({
               url: st.url || "",
               isGenerating: true,
               thinkingActive: Boolean(st.thinkingActive),
+              thoughtFull: curThoughtFull,
               thoughtPreview: curThought,
               partialLen: 0,
               partialText: ""
@@ -1329,6 +1366,7 @@ export function buildPollAndExtractRunCode({
         url: finalSt.url || "",
         isGenerating: Boolean(finalSt.isGenerating),
         thinkingActive: Boolean(finalSt.thinkingActive),
+        thoughtFull: String(finalSt.thoughtFull || ""),
         thoughtPreview: String(finalSt.thoughtPreview || ""),
         partialLen: finalText.length,
         ...(finalText ? { partialText: finalText } : {})

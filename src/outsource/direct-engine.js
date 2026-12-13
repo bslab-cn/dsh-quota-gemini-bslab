@@ -1221,6 +1221,8 @@ export async function* executeWebGeminiDirect({
       let stalledPartialRounds = 0;
       let lastProgressGrew = false;
       let lastThoughtReported = "";
+      let lastThoughtFull = "";
+      let thoughtHeaderSent = false;
       let lastHeartbeatAt = Date.now();
       const maxWallMs = Math.max(180_000, (maxPollRounds + extraStreamingRounds + 2) * pollWindowMs);
       const formatPartialNote = (rawPartial) => {
@@ -1247,7 +1249,8 @@ export async function* executeWebGeminiDirect({
               maxWaitMs: pollWindowMs,
               streamChunkMs: streamChunks ? streamChunkMs : 0,
               lastReportedLen: lastPartialLen,
-              lastThought: lastThoughtReported
+              lastThought: lastThoughtReported,
+              lastThoughtLen: lastThoughtFull.length
             }),
             { timeout: Math.min(58_000, pollWindowMs + 14_000), maxChars: 145_000, signal }
           );
@@ -1268,15 +1271,45 @@ export async function* executeWebGeminiDirect({
             break;
           }
           if (pollRes?.streaming && pollRes.thinkingHeartbeat) {
+            const thoughtFull = String(pollRes.thoughtFull || "").trim();
             const thoughtText = String(pollRes.thoughtPreview || "").trim();
-            const hasNewThought = Boolean(thoughtText && thoughtText !== lastThoughtReported);
-            if (hasNewThought) lastThoughtReported = thoughtText;
-            if (hasNewThought || Date.now() - lastHeartbeatAt >= 6_000) {
+            let thoughtDelta = "";
+            if (thoughtFull && thoughtFull !== lastThoughtFull) {
+              if (lastThoughtFull && thoughtFull.startsWith(lastThoughtFull)) {
+                thoughtDelta = thoughtFull.slice(lastThoughtFull.length);
+              } else if (!lastThoughtFull) {
+                thoughtDelta = thoughtFull;
+              } else {
+                // Fallback: find longest suffix/prefix overlap or emit tail delta
+                let overlap = 0;
+                const maxProbe = Math.min(lastThoughtFull.length, thoughtFull.length, 240);
+                for (let k = maxProbe; k >= 12; k--) {
+                  if (thoughtFull.startsWith(lastThoughtFull.slice(-k))) {
+                    overlap = k;
+                    break;
+                  }
+                }
+                thoughtDelta = overlap > 0 ? thoughtFull.slice(overlap) : `\n${thoughtFull.slice(-400)}`;
+              }
+              lastThoughtFull = thoughtFull;
+            }
+            const hasNewThought = Boolean(thoughtDelta.trim() || (thoughtText && thoughtText !== lastThoughtReported));
+            if (thoughtText) lastThoughtReported = thoughtText;
+            if (thoughtDelta.trim()) {
+              lastHeartbeatAt = Date.now();
+              const prefix = thoughtHeaderSent ? "" : `🧠 网页版 ${actualLabel} 实时思考过程：\n`;
+              thoughtHeaderSent = true;
+              const cleanDelta = thoughtDelta.endsWith("\n") ? thoughtDelta : `${thoughtDelta}\n`;
+              yield {
+                kind: "progress",
+                text: `${prefix}${cleanDelta}`
+              };
+            } else if (hasNewThought || Date.now() - lastHeartbeatAt >= 10_000) {
               lastHeartbeatAt = Date.now();
               const elapsedSec = Math.round((Date.now() - execStartedAt) / 1000);
               yield {
                 kind: "progress",
-                text: hasNewThought
+                text: hasNewThought && thoughtText
                   ? `🧠 网页版 ${actualLabel} 思考中（${elapsedSec}s）：${thoughtText.slice(0, 72)}\n`
                   : `⏳ 网页版 ${actualLabel} 深度思考中（已用时 ${elapsedSec} 秒）…\n`
               };
