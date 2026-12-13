@@ -14,6 +14,7 @@ const DEFAULT_UPDATER_CACHE_DIR = path.join(os.homedir(), "Library", "Caches", "
 const DEFAULT_FEED_URL = "https://download.deepseek.com/dsh-desk/feeds/mac-arm64/";
 const DEFAULT_CHANNEL = "stable";
 const RESTART_COOLDOWN_MS = 15_000;
+const DEFAULT_UPDATE_CACHE_TTL_MS = 5 * 60_000;
 const DEFAULT_DRAIN_POLL_MS = 3_000;
 const DEFAULT_DRAIN_QUIET_MS = 3_000;
 const DEFAULT_DRAIN_MAX_WAIT_MS = 30 * 60_000;
@@ -496,6 +497,8 @@ export function createHostOpsController({
   const reloadClients = new Map();
   let lastRestartTriggeredAt = 0;
   let lastUpdateCache = null;
+  let lastUpdateCachedAt = 0;
+  let inFlightUpdateCheck = null;
   let pendingRestart = null; // { requestedAt, excludeSessionId, maxWaitMs, quietSinceMs, timer, offEvent, lastActive }
   let lastResumeReport = null;
   let resumeBootTimer = null;
@@ -762,23 +765,42 @@ export function createHostOpsController({
     resumeBootTimer.unref?.();
   }
 
-  async function getStatus({ checkUpdate = false, excludeSessionId = null } = {}) {
-    const appInfo = readInstalledAppInfo(appPath);
-    const pendingUpdate = readPendingUpdaterInfo(resolveCacheDir(appInfo), appInfo.currentVersion);
-    const activeSessions = countActiveSessions(ctx, excludeSessionId, { includeWebGeminiQueue });
-
-    let updateResult = lastUpdateCache;
-    if (checkUpdate || !updateResult) {
+  async function fetchUpdateSingleFlight(appInfo) {
+    if (inFlightUpdateCheck) return inFlightUpdateCheck;
+    const task = (async () => {
       const fetched = await fetchLatestOfficialUpdate({
         feedUrl: appInfo.feedUrl,
         channel: appInfo.channel,
         fetchImpl
       });
+      const checkedAtMs = nowFn();
+      const checkedAt = new Date(checkedAtMs).toISOString();
       if (fetched.ok) {
-        updateResult = { ...fetched, checkedAt: new Date(nowFn()).toISOString() };
-        lastUpdateCache = updateResult;
-      } else if (checkUpdate) {
-        updateResult = { ok: false, error: fetched.error, checkedAt: new Date(nowFn()).toISOString() };
+        const nextCache = { ...fetched, checkedAt };
+        lastUpdateCache = nextCache;
+        lastUpdateCachedAt = checkedAtMs;
+        return nextCache;
+      }
+      return { ok: false, error: fetched.error, checkedAt };
+    })().finally(() => {
+      if (inFlightUpdateCheck === task) inFlightUpdateCheck = null;
+    });
+    inFlightUpdateCheck = task;
+    return task;
+  }
+
+  async function getStatus({ checkUpdate = false, excludeSessionId = null } = {}) {
+    const appInfo = readInstalledAppInfo(appPath);
+    const pendingUpdate = readPendingUpdaterInfo(resolveCacheDir(appInfo), appInfo.currentVersion);
+    const activeSessions = countActiveSessions(ctx, excludeSessionId, { includeWebGeminiQueue });
+    const nowBeforeCheck = nowFn();
+    const cacheExpired = !lastUpdateCache || nowBeforeCheck - lastUpdateCachedAt >= DEFAULT_UPDATE_CACHE_TTL_MS;
+
+    let updateResult = lastUpdateCache;
+    if (checkUpdate || cacheExpired) {
+      const fetched = await fetchUpdateSingleFlight(appInfo);
+      if (fetched.ok || checkUpdate) {
+        updateResult = fetched;
       }
     }
 
@@ -1013,6 +1035,7 @@ export function createHostOpsController({
 
   function dispose() {
     disposed = true;
+    inFlightUpdateCheck = null;
     clearPendingRestartState();
     if (resumeBootTimer) {
       clearTimeout(resumeBootTimer);

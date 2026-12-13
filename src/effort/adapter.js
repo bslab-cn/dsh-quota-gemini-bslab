@@ -1,5 +1,9 @@
-import { CACHE_WARM_WINDOW_MS, readAgyPoolQuotaSummary } from "./quota.js";
-import { resolveSmartTurnDecision } from "./smart-router.js";
+import { readAgyPoolQuotaSummary } from "./quota.js";
+import {
+  getSessionCacheTracker,
+  resolveSmartTurnDecision,
+  updateSessionCacheTracker
+} from "./smart-router.js";
 
 const EFFORT_SEP = "@@";
 const PROVIDER_SEP = "__";
@@ -109,27 +113,39 @@ export function extractEfforts(info) {
   return out;
 }
 
-export async function safeResolveModelInfo(llm, provider, modelId, signal, cache) {
+export async function safeResolveModelInfo(llm, provider, modelId, signal, cache, inFlightMap = null) {
   const cacheKey = `${provider}::${modelId}`;
   const now = Date.now();
   const cached = cache.get(cacheKey);
   if (cached && now - cached.at < RESOLVE_CACHE_TTL_MS) {
     return cached.value;
   }
-  let value = null;
-  try {
-    if (typeof llm.resolveModelInfo === "function") {
-      value = await llm.resolveModelInfo(provider, modelId, signal);
-    } else if (typeof llm.resolveModel === "function") {
-      value = await llm.resolveModel(provider, modelId, signal);
+  if (!signal && inFlightMap && inFlightMap.has(cacheKey)) {
+    return inFlightMap.get(cacheKey);
+  }
+  const task = (async () => {
+    let value = null;
+    try {
+      if (typeof llm.resolveModelInfo === "function") {
+        value = await llm.resolveModelInfo(provider, modelId, signal);
+      } else if (typeof llm.resolveModel === "function") {
+        value = await llm.resolveModel(provider, modelId, signal);
+      }
+    } catch {
+      value = null;
     }
-  } catch {
-    value = null;
+    if (value) {
+      cache.set(cacheKey, { at: Date.now(), value });
+    }
+    return value;
+  })();
+  if (!signal && inFlightMap) {
+    inFlightMap.set(cacheKey, task);
+    task.finally(() => {
+      if (inFlightMap.get(cacheKey) === task) inFlightMap.delete(cacheKey);
+    });
   }
-  if (value) {
-    cache.set(cacheKey, { at: now, value });
-  }
-  return value;
+  return task;
 }
 
 export async function safeListProviderModels(rawListModels, llm, provider) {
@@ -176,12 +192,18 @@ function pinRank(modelId, pinModels) {
 
 export function createEffortDirectAdapter(llm, rawListModels, cfg, runtimeState = {}, writeLog = () => {}) {
   const resolveCache = new Map();
+  const resolveInFlight = new Map();
+  const readQuota = (now) => (
+    typeof runtimeState.readQuotaSummary === "function"
+      ? runtimeState.readQuotaSummary(now)
+      : readAgyPoolQuotaSummary(cfg.agyPoolPath, now)
+  );
 
   class EffortDirectAdapter extends LlmAdapterBase {
     providerInfo() {
       let displayName = cfg.providerName;
       if (cfg.showQuotaInGroupName) {
-        const q = readAgyPoolQuotaSummary(cfg.agyPoolPath);
+        const q = readQuota();
         if (q?.compactTag) {
           displayName = `${cfg.providerName} · ${q.compactTag}`;
         }
@@ -206,7 +228,7 @@ export function createEffortDirectAdapter(llm, rawListModels, cfg, runtimeState 
           let efforts = extractEfforts(m);
           let resolved = null;
           if (efforts.length === 0) {
-            resolved = await safeResolveModelInfo(llm, srcProvider, modelId, undefined, resolveCache);
+            resolved = await safeResolveModelInfo(llm, srcProvider, modelId, undefined, resolveCache, resolveInFlight);
             efforts = extractEfforts(resolved);
           }
           if (efforts.length === 0) return null;
@@ -267,7 +289,7 @@ export function createEffortDirectAdapter(llm, rawListModels, cfg, runtimeState 
       if (decoded.sourceProvider === cfg.providerId) {
         throw new Error(`[dsh-go-effort] recursive provider reference blocked: ${modelId}`);
       }
-      const upstream = await safeResolveModelInfo(llm, decoded.sourceProvider, decoded.sourceModel, signal, resolveCache);
+      const upstream = await safeResolveModelInfo(llm, decoded.sourceProvider, decoded.sourceModel, signal, resolveCache, resolveInFlight);
       const baseName = (typeof upstream?.name === "string" && upstream.name.trim()) || decoded.sourceModel;
       const upstreamEfforts = extractEfforts(upstream);
       const matched = upstreamEfforts.find((e) => e.id === decoded.effort);
@@ -322,19 +344,23 @@ export function createEffortDirectAdapter(llm, rawListModels, cfg, runtimeState 
       if (typeof llm.stream !== "function") {
         throw new Error("[dsh-go-effort] ctx.llm.stream is unavailable");
       }
-      const quotaSummary = readAgyPoolQuotaSummary(cfg.agyPoolPath);
+      const sessionId = String(options?.sessionId ?? "").trim();
+      const now = Date.now();
+      const quotaSummary = readQuota(now);
+      const sessionTracker = getSessionCacheTracker(runtimeState, sessionId);
       const decision = resolveSmartTurnDecision({
         requestedEffort: decoded.effort,
         effortOverride: runtimeState.effortOverride,
         targetModel: decoded.sourceModel,
         messages: options?.messages,
         quotaSummary,
-        cacheTracker: runtimeState.cacheTracker
+        cacheTracker: sessionTracker,
+        now
       });
       runtimeState.lastRouteDecision = {
         ...decision,
         targetModel: decoded.sourceModel,
-        updatedAt: Date.now()
+        updatedAt: now
       };
       const effectiveEffort = decision.effort;
       const forwarded = {
@@ -343,16 +369,6 @@ export function createEffortDirectAdapter(llm, rawListModels, cfg, runtimeState 
         model: decoded.sourceModel,
         reasoningEffort: effectiveEffort,
         __dgeSmartRouted: true
-      };
-      const now = Date.now();
-      const prev = runtimeState.cacheTracker;
-      const sameTarget = prev && prev.lastModel === forwarded.model && prev.lastEffort === forwarded.reasoningEffort;
-      const withinWarm = prev && prev.lastCallAt && now - prev.lastCallAt < CACHE_WARM_WINDOW_MS;
-      runtimeState.cacheTracker = {
-        lastCallAt: now,
-        lastModel: forwarded.model,
-        lastEffort: forwarded.reasoningEffort,
-        hotStreak: sameTarget && withinWarm ? (prev.hotStreak ?? 0) + 1 : 0
       };
       writeLog("stream forwarding", {
         from: options?.model,
@@ -363,9 +379,28 @@ export function createEffortDirectAdapter(llm, rawListModels, cfg, runtimeState 
         routeReason: decision.reason,
         cacheAffinityKept: decision.cacheAffinityKept,
         recommendWebGemini: decision.recommendWebGemini,
-        hotStreak: runtimeState.cacheTracker.hotStreak
+        sessionId: sessionId || "(global)"
       });
-      yield* llm.stream(forwarded);
+
+      let sawErrorFinish = false;
+      let sawOutput = false;
+      for await (const chunk of llm.stream(forwarded)) {
+        if (chunk?.type === "finish" && chunk?.reason?.kind === "error") {
+          sawErrorFinish = true;
+        } else if (chunk !== undefined) {
+          sawOutput = true;
+        }
+        yield chunk;
+      }
+      if (!sawErrorFinish && sawOutput) {
+        updateSessionCacheTracker(runtimeState, {
+          sessionId,
+          model: forwarded.model,
+          effort: forwarded.reasoningEffort,
+          now: Date.now(),
+          succeeded: true
+        });
+      }
     }
   }
 

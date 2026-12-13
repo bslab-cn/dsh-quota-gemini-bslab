@@ -4,10 +4,12 @@ import os from "node:os";
 import { fileURLToPath } from "node:url";
 import { createRotatingLogger } from "./src/common/logger.js";
 import {
-  CACHE_WARM_WINDOW_MS,
   DEFAULT_AGY_POOL_PATH,
+  DEFAULT_OMNI_QUOTA_PATH,
+  createQuotaStateBus,
   formatCacheWarmthStatus,
   readAgyPoolQuotaSummary,
+  readAgyPoolQuotaSummaryAsync,
   formatQuotaMarkdown
 } from "./src/effort/quota.js";
 import {
@@ -24,7 +26,9 @@ import {
 import {
   evaluateQuotaPace,
   extractTurnSignals,
-  resolveSmartTurnDecision
+  getSessionCacheTracker,
+  resolveSmartTurnDecision,
+  updateSessionCacheTracker
 } from "./src/effort/smart-router.js";
 import {
   collectMarkdownFiles,
@@ -258,22 +262,27 @@ function inferQuotaFamilyFromModel(modelId) {
   return "";
 }
 
-function handleQuotaHttpRequest(req, res, cfg, opts = {}) {
+async function handleQuotaHttpRequest(req, res, cfg, opts = {}) {
   const method = String(req?.method || "GET").toUpperCase();
   if (method !== "GET") {
     sendEffortJson(res, 405, { ok: false, error: "method not allowed" });
-    return Promise.resolve();
+    return;
   }
   const now = typeof opts.now === "number" ? opts.now : Date.now();
   let sessionId = "";
   let requestedFamily = "";
+  let forceRefresh = false;
   try {
     const parsedUrl = new URL(req?.url || QUOTA_API_PATH, "http://127.0.0.1");
     sessionId = String(parsedUrl.searchParams.get("sessionId") || "").trim();
     requestedFamily = String(parsedUrl.searchParams.get("family") || "").trim().toLowerCase();
+    const rf = parsedUrl.searchParams.get("refresh");
+    forceRefresh = rf === "1" || rf === "true";
   } catch {}
 
-  const summary = readAgyPoolQuotaSummary(cfg?.agyPoolPath, now);
+  const summary = typeof opts.readQuotaSummaryAsync === "function"
+    ? await opts.readQuotaSummaryAsync(now, { forceRefresh })
+    : await readAgyPoolQuotaSummaryAsync(cfg?.agyPoolPath, now, opts.omniQuotaPath, { forceRefresh });
   if (!summary || !Array.isArray(summary.families) || summary.families.length === 0) {
     sendEffortJson(res, 200, {
       ok: true,
@@ -287,7 +296,7 @@ function handleQuotaHttpRequest(req, res, cfg, opts = {}) {
       families: [],
       updatedAt: new Date(now).toISOString()
     });
-    return Promise.resolve();
+    return;
   }
 
   let activeModel = "";
@@ -302,7 +311,9 @@ function handleQuotaHttpRequest(req, res, cfg, opts = {}) {
   sendEffortJson(res, 200, {
     ok: true,
     available: true,
+    degraded: Boolean(summary.degraded),
     accountCount: summary.accountCount,
+    omniPoolCount: summary.omniPoolCount ?? 0,
     activeFamily: active?.key || null,
     activeModel,
     primary: summary.primary,
@@ -311,7 +322,10 @@ function handleQuotaHttpRequest(req, res, cfg, opts = {}) {
     families: summary.families,
     updatedAt: new Date(now).toISOString()
   });
-  return Promise.resolve();
+}
+
+function isAsyncIterable(val) {
+  return Boolean(val && typeof val === "object" && typeof val[Symbol.asyncIterator] === "function");
 }
 
 function installSmartEffortLlmStreamHook(ctx, cfg, runtimeState, logFn = () => {}) {
@@ -328,32 +342,28 @@ function installSmartEffortLlmStreamHook(ctx, cfg, runtimeState, logFn = () => {
     if (!modelId || /orchestrator/i.test(modelId)) {
       return next();
     }
+    const sessionId = String(llmOptions.sessionId || "").trim();
     const requestedEffort = String(llmOptions.reasoningEffort || "medium").toLowerCase();
-    const quotaSummary = readAgyPoolQuotaSummary(cfg.agyPoolPath);
+    const now = Date.now();
+    const quotaSummary = typeof runtimeState.readQuotaSummary === "function"
+      ? runtimeState.readQuotaSummary(now)
+      : readAgyPoolQuotaSummary(cfg.agyPoolPath, now);
+    const sessionTracker = getSessionCacheTracker(runtimeState, sessionId);
     const decision = resolveSmartTurnDecision({
       requestedEffort,
       effortOverride: mode,
       targetModel: modelId,
       messages: llmOptions.messages,
       quotaSummary,
-      cacheTracker: runtimeState.cacheTracker
+      cacheTracker: sessionTracker,
+      now
     });
-    const now = Date.now();
     runtimeState.lastRouteDecision = {
       ...decision,
       targetModel: modelId,
       updatedAt: now
     };
     llmOptions.reasoningEffort = decision.effort;
-    const prev = runtimeState.cacheTracker;
-    const sameTarget = prev && prev.lastModel === modelId && prev.lastEffort === decision.effort;
-    const withinWarm = prev && prev.lastCallAt && now - prev.lastCallAt < CACHE_WARM_WINDOW_MS;
-    runtimeState.cacheTracker = {
-      lastCallAt: now,
-      lastModel: modelId,
-      lastEffort: decision.effort,
-      hotStreak: sameTarget && withinWarm ? (prev.hotStreak ?? 0) + 1 : 0
-    };
     logFn("smart effort routed (direct provider)", {
       provider: llmOptions.provider || "(unknown)",
       model: modelId,
@@ -361,9 +371,44 @@ function installSmartEffortLlmStreamHook(ctx, cfg, runtimeState, logFn = () => {
       toEffort: decision.effort,
       routeTier: decision.tier,
       routeReason: decision.reason,
-      cacheAffinityKept: decision.cacheAffinityKept
+      cacheAffinityKept: decision.cacheAffinityKept,
+      sessionId: sessionId || "(global)"
     });
-    return next();
+
+    const commitSuccess = () => {
+      updateSessionCacheTracker(runtimeState, {
+        sessionId,
+        model: modelId,
+        effort: decision.effort,
+        now: Date.now(),
+        succeeded: true
+      });
+    };
+
+    const result = next();
+    if (isAsyncIterable(result)) {
+      return (async function* () {
+        let sawErrorFinish = false;
+        let sawOutput = false;
+        for await (const chunk of result) {
+          if (chunk?.type === "finish" && chunk?.reason?.kind === "error") {
+            sawErrorFinish = true;
+          } else if (chunk !== undefined) {
+            sawOutput = true;
+          }
+          yield chunk;
+        }
+        if (!sawErrorFinish && sawOutput) commitSuccess();
+      })();
+    }
+    if (result && typeof result.then === "function") {
+      return result.then((val) => {
+        commitSuccess();
+        return val;
+      });
+    }
+    commitSuccess();
+    return result;
   };
   const off = ctx.on("llm/stream", handler, { global: true });
   return typeof off === "function" ? off : () => {};
@@ -427,6 +472,10 @@ export function apply(ctx, entryConfig = {}) {
     llmMethods: [...new Set(llmKeys)].slice(0, 30)
   });
 
+  const quotaBus = createQuotaStateBus();
+  const readQuotaSummary = (now = Date.now(), opts = {}) => quotaBus.readSummary(cfg.agyPoolPath, now, undefined, opts);
+  const readQuotaSummaryAsync = (now = Date.now(), opts = {}) => quotaBus.readSummaryAsync(cfg.agyPoolPath, now, undefined, opts);
+
   const runtimeState = {
     startedAt: new Date().toISOString(),
     llmAdapterLoaded,
@@ -434,13 +483,15 @@ export function apply(ctx, entryConfig = {}) {
     lastListAt: null,
     lastSourceProviders: [],
     lastExpandedCount: 0,
-    lastMdList: []
+    lastMdList: [],
+    readQuotaSummary,
+    readQuotaSummaryAsync
   };
   const hostOps = createHostOpsController({ ctx, writeLog });
   const nativeBridge = registerGoEffortDshGoNative(ctx, {
     runtimeState,
     hostOps,
-    readQuotaSummary: () => readAgyPoolQuotaSummary(cfg.agyPoolPath),
+    readQuotaSummary: () => readQuotaSummary(),
     formatCacheWarmth: () => formatCacheWarmthStatus(runtimeState.cacheTracker),
     writeLog
   });
@@ -455,6 +506,7 @@ export function apply(ctx, entryConfig = {}) {
 
   const rawListModels = typeof llm.listModels === "function" ? llm.listModels : null;
   const enrichCache = new Map();
+  const enrichInFlight = new Map();
   let restoreListModels = null;
 
   if (cfg.patchOriginalCatalog && rawListModels) {
@@ -472,7 +524,7 @@ export function apply(ctx, entryConfig = {}) {
         const p = typeof row.provider === "string" && row.provider ? row.provider : provider;
         const id = typeof row.id === "string" ? row.id : "";
         if (!p || !id || p === cfg.providerId) return row;
-        const resolved = await safeResolveModelInfo(llm, p, id, undefined, enrichCache);
+        const resolved = await safeResolveModelInfo(llm, p, id, undefined, enrichCache, enrichInFlight);
         if (resolved?.reasoning && extractEfforts(resolved).length > 0) {
           return {
             ...row,
@@ -505,18 +557,18 @@ export function apply(ctx, entryConfig = {}) {
     return;
   }
 
-  // Watch pool.json for real quota percentage / coarse bucket changes (never churn every minute).
-  let quotaWatcher = null;
+  // Watch pool.json and omni-link quotas.json for real quota percentage / coarse bucket / cooldown changes.
+  const quotaWatchers = [];
   let quotaPollTimer = null;
   let quotaDebounce = null;
   if (cfg.showQuotaInGroupName && cfg.agyPoolPath) {
-    let lastRefreshKey = readAgyPoolQuotaSummary(cfg.agyPoolPath)?.refreshKey ?? "";
-    const checkQuotaChanged = () => {
-      const summary = readAgyPoolQuotaSummary(cfg.agyPoolPath);
+    let lastRefreshKey = readQuotaSummary()?.refreshKey ?? "";
+    const checkQuotaChanged = (forceRefresh = false) => {
+      const summary = readQuotaSummary(Date.now(), { forceRefresh });
       const nextKey = summary?.refreshKey ?? "";
       if (!nextKey || nextKey === lastRefreshKey) return;
       lastRefreshKey = nextKey;
-      writeLog("pool.json quota updated, refreshing provider group", { compactTag: summary.compactTag, refreshKey: nextKey });
+      writeLog("quota state updated, refreshing provider group", { compactTag: summary.compactTag, refreshKey: nextKey });
       try {
         if (typeof handle?.replace === "function") {
           handle.replace([cfg.providerId]);
@@ -537,21 +589,30 @@ export function apply(ctx, entryConfig = {}) {
       if (quotaDebounce) clearTimeout(quotaDebounce);
       quotaDebounce = setTimeout(() => {
         quotaDebounce = null;
-        checkQuotaChanged();
+        quotaBus.invalidate();
+        checkQuotaChanged(true);
       }, 600);
     };
-    try {
-      const poolDir = path.dirname(cfg.agyPoolPath);
-      const poolBase = path.basename(cfg.agyPoolPath);
-      if (fs.existsSync(poolDir)) {
-        quotaWatcher = fs.watch(poolDir, (_eventType, filename) => {
-          if (!filename || filename === poolBase) scheduleCheck();
-        });
-        quotaWatcher.on?.("error", () => {});
-        quotaWatcher.unref?.();
-      }
-    } catch {}
-    quotaPollTimer = setInterval(checkQuotaChanged, QUOTA_POLL_INTERVAL_MS);
+    const watchTargetFile = (filePath) => {
+      if (!filePath) return;
+      try {
+        const dir = path.dirname(filePath);
+        const base = path.basename(filePath);
+        if (fs.existsSync(dir)) {
+          const w = fs.watch(dir, (_eventType, filename) => {
+            if (!filename || filename === base) scheduleCheck();
+          });
+          w.on?.("error", () => {});
+          w.unref?.();
+          quotaWatchers.push(w);
+        }
+      } catch {}
+    };
+    watchTargetFile(cfg.agyPoolPath);
+    if (cfg.agyPoolPath === DEFAULT_AGY_POOL_PATH) {
+      watchTargetFile(DEFAULT_OMNI_QUOTA_PATH);
+    }
+    quotaPollTimer = setInterval(() => checkQuotaChanged(false), QUOTA_POLL_INTERVAL_MS);
     quotaPollTimer.unref?.();
   }
 
@@ -640,7 +701,7 @@ export function apply(ctx, entryConfig = {}) {
       name: "quota",
       description: "查看 AGY 各模型家族的 5 小时额度、周额度与重置倒计时",
       handler: () => {
-        const summary = readAgyPoolQuotaSummary(cfg.agyPoolPath);
+        const summary = readQuotaSummary(Date.now(), { forceRefresh: true });
         return {
           kind: "success",
           text: formatQuotaMarkdown(summary)
@@ -684,7 +745,7 @@ export function apply(ctx, entryConfig = {}) {
       description: "一屏查看 DSH Go 思考强度插件状态、AGY 5h/周额度与手机端快捷命令",
       handler: async (invocation) => {
         const models = await adapter.listModels();
-        const quotaSummary = readAgyPoolQuotaSummary(cfg.agyPoolPath);
+        const quotaSummary = await readQuotaSummaryAsync(Date.now(), { forceRefresh: true });
         const sid = String(invocation?.session?.id ?? invocation?.sessionId ?? "").trim();
         const outsourceState = outsourceStore.getEffective(sid);
         const outsourceBadge = formatOutsourceShortBadge(outsourceState);
@@ -842,6 +903,7 @@ export function apply(ctx, entryConfig = {}) {
           path: QUOTA_API_PATH,
           handler: guardDshRouteHandler(connection, (req, res) =>
             void handleQuotaHttpRequest(req, res, cfg, {
+              readQuotaSummaryAsync,
               resolveSessionModelFn: (sid) => {
                 if (!sid) return "";
                 try {
@@ -908,7 +970,9 @@ export function apply(ctx, entryConfig = {}) {
     try { offOutsourcePreStep?.(); } catch {}
     if (quotaDebounce) clearTimeout(quotaDebounce);
     if (quotaPollTimer) clearInterval(quotaPollTimer);
-    try { quotaWatcher?.close?.(); } catch {}
+    for (const w of quotaWatchers) {
+      try { w?.close?.(); } catch {}
+    }
     for (const off of commandDisposers) {
       try { off(); } catch {}
     }

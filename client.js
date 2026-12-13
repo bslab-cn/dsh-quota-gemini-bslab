@@ -575,11 +575,54 @@ window.__ModuleLoader__.load({
       return latestSessionId;
     }
 
-    async function fetchOutsourceState(sessionId, refresh = false) {
+    function isPageVisible() {
+      if (typeof document === "undefined") return true;
+      if (document.hidden === true) return false;
+      if (typeof document.visibilityState === "string" && document.visibilityState === "hidden") return false;
+      return true;
+    }
+
+    function createAbortController() {
+      return typeof AbortController === "function" ? new AbortController() : null;
+    }
+
+    function pushDisposer(list, handle) {
+      if (typeof handle === "function") {
+        list.push(handle);
+      } else if (handle && typeof handle.dispose === "function") {
+        list.push(() => handle.dispose());
+      }
+    }
+
+    const outsourceChannel = {
+      seqBySession: new Map(),
+      inFlightBySession: new Map(),
+      nextSeq(sessionId) {
+        const key = sessionId || "__global__";
+        const next = (this.seqBySession.get(key) || 0) + 1;
+        this.seqBySession.set(key, next);
+        return next;
+      },
+      currentSeq(sessionId) {
+        return this.seqBySession.get(sessionId || "__global__") || 0;
+      },
+      abortInFlight(sessionId) {
+        const key = sessionId || "__global__";
+        const cur = this.inFlightBySession.get(key);
+        if (cur) {
+          try { cur.controller?.abort(); } catch {}
+          this.inFlightBySession.delete(key);
+        }
+      },
+    };
+
+    async function fetchOutsourceState(sessionId, refresh = false, { signal } = {}) {
       const params = new URLSearchParams();
       if (sessionId) params.set("sessionId", sessionId);
       if (refresh) params.set("refresh", "1");
-      const res = await fetch(`${API_PATH}?${params.toString()}`, { credentials: "same-origin", cache: "no-store" });
+      const init = { credentials: "same-origin", cache: "no-store" };
+      if (signal) init.signal = signal;
+      const res = await fetch(`${API_PATH}?${params.toString()}`, init);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       return await res.json();
     }
@@ -670,52 +713,107 @@ window.__ModuleLoader__.load({
           browser: { connected: false },
         });
         const [loading, setLoading] = useState(false);
+        const mountedRef = useRef(true);
+        const mutatingRef = useRef(false);
+        const lastVisibleRefreshRef = useRef(0);
 
         const refresh = useCallback(
           async (forceProbe = false) => {
-            setLoading(true);
-            try {
-              const next = await fetchOutsourceState(sessionId, forceProbe);
-              if (next && next.ok) setData(next);
-            } catch {}
-            finally {
-              setLoading(false);
+            if (!forceProbe && mutatingRef.current) return null;
+            const key = sessionId || "__global__";
+            const existing = outsourceChannel.inFlightBySession.get(key);
+            if (!forceProbe && existing) {
+              return existing.promise;
             }
+            if (forceProbe && existing) {
+              outsourceChannel.abortInFlight(sessionId);
+            }
+            const seq = outsourceChannel.nextSeq(sessionId);
+            const controller = createAbortController();
+            if (mountedRef.current) setLoading(true);
+            const promise = (async () => {
+              try {
+                const next = await fetchOutsourceState(sessionId, forceProbe, { signal: controller?.signal });
+                if (mountedRef.current && seq === outsourceChannel.currentSeq(sessionId) && next && next.ok) {
+                  setData(next);
+                  lastVisibleRefreshRef.current = Date.now();
+                }
+                return next;
+              } catch {
+                return null;
+              } finally {
+                const cur = outsourceChannel.inFlightBySession.get(key);
+                if (cur && cur.seq === seq) {
+                  outsourceChannel.inFlightBySession.delete(key);
+                }
+                if (mountedRef.current) setLoading(false);
+              }
+            })();
+            outsourceChannel.inFlightBySession.set(key, { seq, controller, promise });
+            return promise;
           },
           [sessionId],
         );
 
         useEffect(() => {
+          mountedRef.current = true;
           refresh(false);
           const onSync = (ev) => {
+            if (!mountedRef.current) return;
             const detail = ev?.detail;
             if (!detail?.data?.ok) return;
             if (!detail.sessionId || !sessionId || detail.sessionId === sessionId) {
               setData(detail.data);
             }
           };
-          const onFocus = () => refresh(false);
+          const onWakeRefresh = () => {
+            if (!mountedRef.current || !isPageVisible()) return;
+            const now = Date.now();
+            if (now - lastVisibleRefreshRef.current < 2000) return;
+            lastVisibleRefreshRef.current = now;
+            refresh(false);
+          };
+          const onVisibility = () => {
+            if (isPageVisible()) onWakeRefresh();
+          };
           window.addEventListener(SYNC_EVENT, onSync);
-          window.addEventListener("focus", onFocus);
-          const timer = setInterval(() => refresh(false), 15000);
+          window.addEventListener("focus", onWakeRefresh);
+          if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+            document.addEventListener("visibilitychange", onVisibility);
+          }
+          const timer = setInterval(() => {
+            if (!mountedRef.current || !isPageVisible()) return;
+            refresh(false);
+          }, 15000);
           return () => {
+            mountedRef.current = false;
+            outsourceChannel.abortInFlight(sessionId);
             window.removeEventListener(SYNC_EVENT, onSync);
-            window.removeEventListener("focus", onFocus);
+            window.removeEventListener("focus", onWakeRefresh);
+            if (typeof document !== "undefined" && typeof document.removeEventListener === "function") {
+              document.removeEventListener("visibilitychange", onVisibility);
+            }
             clearInterval(timer);
           };
         }, [sessionId, refresh]);
 
         const mutate = useCallback(
           async (patch) => {
-            setLoading(true);
+            mutatingRef.current = true;
+            outsourceChannel.abortInFlight(sessionId);
+            const seq = outsourceChannel.nextSeq(sessionId);
+            if (mountedRef.current) setLoading(true);
             try {
               const next = await postOutsourceUpdate(sessionId, patch);
-              if (next && next.ok) setData(next);
+              if (mountedRef.current && seq === outsourceChannel.currentSeq(sessionId) && next && next.ok) {
+                setData(next);
+              }
               return next;
             } catch {
               return null;
             } finally {
-              setLoading(false);
+              mutatingRef.current = false;
+              if (mountedRef.current) setLoading(false);
             }
           },
           [sessionId],
@@ -1161,52 +1259,100 @@ window.__ModuleLoader__.load({
       function SmartEffortComposerPill() {
         const [state, setState] = useState({ mode: "auto", smartEnabled: false, lastDecision: null });
         const [busy, setBusy] = useState(false);
+        const mountedRef = useRef(true);
+        const seqRef = useRef(0);
+        const abortRef = useRef(null);
+        const inFlightRef = useRef(null);
+        const mutatingRef = useRef(false);
+        const lastWakeAtRef = useRef(0);
 
-        const fetchMode = useCallback(async () => {
-          try {
-            const res = await fetch(EFFORT_API_PATH, {
-              method: "GET",
-              credentials: "same-origin",
-              cache: "no-store",
-            });
-            if (!res.ok) return;
-            const json = await res.json();
-            if (json && json.ok) {
-              setState({
-                mode: json.mode || "auto",
-                smartEnabled: Boolean(json.smartEnabled),
-                lastDecision: json.lastDecision || null,
-              });
+        const fetchMode = useCallback(async (force = false) => {
+          if (!force && mutatingRef.current) return null;
+          if (!force && inFlightRef.current) return inFlightRef.current;
+          if (force && abortRef.current) {
+            try { abortRef.current.abort(); } catch {}
+          }
+          const seq = ++seqRef.current;
+          const controller = createAbortController();
+          abortRef.current = controller;
+          const task = (async () => {
+            try {
+              const init = {
+                method: "GET",
+                credentials: "same-origin",
+                cache: "no-store",
+              };
+              if (controller?.signal) init.signal = controller.signal;
+              const res = await fetch(EFFORT_API_PATH, init);
+              if (!res.ok) return null;
+              const json = await res.json();
+              if (mountedRef.current && seq === seqRef.current && json && json.ok) {
+                setState({
+                  mode: json.mode || "auto",
+                  smartEnabled: Boolean(json.smartEnabled),
+                  lastDecision: json.lastDecision || null,
+                });
+                lastWakeAtRef.current = Date.now();
+              }
+              return json;
+            } catch {
+              return null;
+            } finally {
+              if (inFlightRef.current === task) inFlightRef.current = null;
+              if (abortRef.current === controller) abortRef.current = null;
             }
-          } catch {}
+          })();
+          inFlightRef.current = task;
+          return task;
         }, []);
 
         useEffect(() => {
-          fetchMode();
+          mountedRef.current = true;
+          fetchMode(false);
           const onSync = (ev) => {
+            if (!mountedRef.current) return;
             const detail = ev?.detail;
             if (detail && detail.ok) {
+              seqRef.current += 1;
               setState({
                 mode: detail.mode || "auto",
                 smartEnabled: Boolean(detail.smartEnabled),
                 lastDecision: detail.lastDecision || null,
               });
             } else {
-              fetchMode();
+              fetchMode(false);
             }
           };
-          const onFocus = () => fetchMode();
+          const onWakeRefresh = () => {
+            if (!mountedRef.current || !isPageVisible()) return;
+            const now = Date.now();
+            if (now - lastWakeAtRef.current < 2000) return;
+            lastWakeAtRef.current = now;
+            fetchMode(false);
+          };
+          const onVisibility = () => {
+            if (isPageVisible()) onWakeRefresh();
+          };
           const timer = window.setInterval(() => {
-            if (typeof document === "undefined" || document.visibilityState === "visible") {
-              fetchMode();
+            if (mountedRef.current && isPageVisible()) {
+              fetchMode(false);
             }
           }, 15000);
           window.addEventListener(EFFORT_SYNC_EVENT, onSync);
-          window.addEventListener("focus", onFocus);
+          window.addEventListener("focus", onWakeRefresh);
+          if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+            document.addEventListener("visibilitychange", onVisibility);
+          }
           return () => {
+            mountedRef.current = false;
+            try { abortRef.current?.abort(); } catch {}
+            inFlightRef.current = null;
             window.clearInterval(timer);
             window.removeEventListener(EFFORT_SYNC_EVENT, onSync);
-            window.removeEventListener("focus", onFocus);
+            window.removeEventListener("focus", onWakeRefresh);
+            if (typeof document !== "undefined" && typeof document.removeEventListener === "function") {
+              document.removeEventListener("visibilitychange", onVisibility);
+            }
           };
         }, [fetchMode]);
 
@@ -1214,6 +1360,9 @@ window.__ModuleLoader__.load({
           if (busy) return;
           const nextEnabled = !state.smartEnabled;
           const prev = state;
+          mutatingRef.current = true;
+          try { abortRef.current?.abort(); } catch {}
+          const seq = ++seqRef.current;
           setBusy(true);
           setState({
             ...prev,
@@ -1228,26 +1377,31 @@ window.__ModuleLoader__.load({
               body: JSON.stringify({ enabled: nextEnabled }),
             });
             const json = await res.json().catch(() => null);
-            if (res.ok && json && json.ok) {
-              const updated = {
-                ok: true,
-                mode: json.mode || (nextEnabled ? "smart" : "auto"),
-                smartEnabled: Boolean(json.smartEnabled),
-                lastDecision: json.lastDecision || null,
-              };
-              setState({
-                mode: updated.mode,
-                smartEnabled: updated.smartEnabled,
-                lastDecision: updated.lastDecision,
-              });
-              window.dispatchEvent(new CustomEvent(EFFORT_SYNC_EVENT, { detail: updated }));
-            } else {
-              setState(prev);
+            if (mountedRef.current && seq === seqRef.current) {
+              if (res.ok && json && json.ok) {
+                const updated = {
+                  ok: true,
+                  mode: json.mode || (nextEnabled ? "smart" : "auto"),
+                  smartEnabled: Boolean(json.smartEnabled),
+                  lastDecision: json.lastDecision || null,
+                };
+                setState({
+                  mode: updated.mode,
+                  smartEnabled: updated.smartEnabled,
+                  lastDecision: updated.lastDecision,
+                });
+                window.dispatchEvent(new CustomEvent(EFFORT_SYNC_EVENT, { detail: updated }));
+              } else {
+                setState(prev);
+              }
             }
           } catch {
-            setState(prev);
+            if (mountedRef.current && seq === seqRef.current) {
+              setState(prev);
+            }
           } finally {
-            setBusy(false);
+            mutatingRef.current = false;
+            if (mountedRef.current) setBusy(false);
           }
         }, [busy, state]);
 
@@ -1488,8 +1642,8 @@ window.__ModuleLoader__.load({
                 ),
                 isCur && h("span", { className: "dge-quota-cur-badge" }, "当前"),
               ),
-              renderBarRow("5h", "外环 · 5 小时池", fam.fiveHour, fam.fiveHourReset),
               renderBarRow("wk", fam.fiveHour === null ? "周总额度" : "内环 · 周总额度", fam.weekly, fam.weeklyReset),
+              renderBarRow("5h", "外环 · 5 小时池", fam.fiveHour, fam.fiveHourReset),
               fam.note &&
                 h(
                   "div",
@@ -1526,44 +1680,98 @@ window.__ModuleLoader__.load({
         const [loading, setLoading] = useState(false);
         const [open, setOpen] = useState(false);
         const btnRef = useRef(null);
+        const mountedRef = useRef(true);
+        const seqRef = useRef(0);
+        const abortRef = useRef(null);
+        const inFlightRef = useRef(null);
+        const lastWakeAtRef = useRef(0);
 
-        const fetchQuota = useCallback(async () => {
-          setLoading(true);
-          try {
-            const params = new URLSearchParams();
-            if (sessionId) params.set("sessionId", sessionId);
-            const qs = params.toString();
-            const res = await fetch(qs ? `${QUOTA_API_PATH}?${qs}` : QUOTA_API_PATH, {
-              method: "GET",
-              credentials: "same-origin",
-              cache: "no-store",
-            });
-            if (!res.ok) return;
-            const json = await res.json();
-            if (json && json.ok) {
-              setData(json);
-              try {
-                window.dispatchEvent(new CustomEvent(QUOTA_SYNC_EVENT, { detail: json }));
-              } catch {}
-            }
-          } catch {}
-          finally {
-            setLoading(false);
+        const fetchQuota = useCallback(async (forceRefresh = false) => {
+          if (!forceRefresh && inFlightRef.current) {
+            return inFlightRef.current;
           }
+          if (forceRefresh && abortRef.current) {
+            try { abortRef.current.abort(); } catch {}
+          }
+          const seq = ++seqRef.current;
+          const controller = createAbortController();
+          abortRef.current = controller;
+          if (mountedRef.current) setLoading(true);
+          const task = (async () => {
+            try {
+              const params = new URLSearchParams();
+              if (sessionId) params.set("sessionId", sessionId);
+              if (forceRefresh) params.set("refresh", "1");
+              const qs = params.toString();
+              const init = {
+                method: "GET",
+                credentials: "same-origin",
+                cache: "no-store",
+              };
+              if (controller?.signal) init.signal = controller.signal;
+              const res = await fetch(qs ? `${QUOTA_API_PATH}?${qs}` : QUOTA_API_PATH, init);
+              if (!res.ok) return null;
+              const json = await res.json();
+              if (mountedRef.current && seq === seqRef.current && json && json.ok) {
+                setData(json);
+                lastWakeAtRef.current = Date.now();
+                try {
+                  window.dispatchEvent(new CustomEvent(QUOTA_SYNC_EVENT, { detail: json }));
+                } catch {}
+              }
+              return json;
+            } catch {
+              return null;
+            } finally {
+              if (inFlightRef.current === task) inFlightRef.current = null;
+              if (abortRef.current === controller) abortRef.current = null;
+              if (mountedRef.current) setLoading(false);
+            }
+          })();
+          inFlightRef.current = task;
+          return task;
         }, [sessionId]);
 
         useEffect(() => {
-          fetchQuota();
-          const onFocus = () => fetchQuota();
+          mountedRef.current = true;
+          fetchQuota(false);
+          const onWakeRefresh = () => {
+            if (!mountedRef.current || !isPageVisible()) return;
+            const now = Date.now();
+            if (now - lastWakeAtRef.current < 2000) return;
+            lastWakeAtRef.current = now;
+            fetchQuota(false);
+          };
+          const onVisibility = () => {
+            if (isPageVisible()) onWakeRefresh();
+          };
+          const onSync = (ev) => {
+            if (!mountedRef.current) return;
+            const detail = ev?.detail;
+            if (detail && detail.ok) {
+              setData(detail);
+            }
+          };
           const timer = window.setInterval(() => {
-            if (typeof document === "undefined" || document.visibilityState === "visible") {
-              fetchQuota();
+            if (mountedRef.current && isPageVisible()) {
+              fetchQuota(false);
             }
           }, 60_000);
-          window.addEventListener("focus", onFocus);
+          window.addEventListener("focus", onWakeRefresh);
+          window.addEventListener(QUOTA_SYNC_EVENT, onSync);
+          if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+            document.addEventListener("visibilitychange", onVisibility);
+          }
           return () => {
+            mountedRef.current = false;
+            try { abortRef.current?.abort(); } catch {}
+            inFlightRef.current = null;
             window.clearInterval(timer);
-            window.removeEventListener("focus", onFocus);
+            window.removeEventListener("focus", onWakeRefresh);
+            window.removeEventListener(QUOTA_SYNC_EVENT, onSync);
+            if (typeof document !== "undefined" && typeof document.removeEventListener === "function") {
+              document.removeEventListener("visibilitychange", onVisibility);
+            }
           };
         }, [fetchQuota]);
 
@@ -1575,11 +1783,14 @@ window.__ModuleLoader__.load({
         const statusOnly = !has5h && !hasWk;
         if (statusOnly && !active.note) return null;
 
-        const primaryPct = has5h ? active.fiveHour : active.weekly;
-        const isLow = Boolean(active.rateLimited) || (has5h && active.fiveHour <= 20) || (hasWk && active.weekly <= 20);
+        // 口径对齐：周余量优先（当周池存在且周余量偏低或缺失5h时展示周余量，绝不被 5h=100% 掩盖周耗尽）
+        const primaryPct = hasWk && (active.weekly <= 20 || !has5h || active.weekly < active.fiveHour)
+          ? active.weekly
+          : (has5h ? active.fiveHour : active.weekly);
+        const isLow = Boolean(active.rateLimited || active.inCooldown) || (has5h && active.fiveHour <= 20) || (hasWk && active.weekly <= 20);
         const tipParts = [];
-        if (has5h) tipParts.push(`外环 5小时池 ${active.fiveHour}%${active.fiveHourReset ? `（${active.fiveHourReset}）` : ""}`);
         if (hasWk) tipParts.push(`${has5h ? "内环 " : ""}周总额度 ${active.weekly}%${active.weeklyReset ? `（${active.weeklyReset}）` : ""}`);
+        if (has5h) tipParts.push(`外环 5小时池 ${active.fiveHour}%${active.fiveHourReset ? `（${active.fiveHourReset}）` : ""}`);
         if (active.note) tipParts.push(active.note);
         const tooltip = `${active.label || "AI 池"} · ${tipParts.join(" · ")}｜点击查看全池详情`;
 
@@ -1599,13 +1810,13 @@ window.__ModuleLoader__.load({
               onClick: () => {
                 const next = !open;
                 setOpen(next);
-                if (next) fetchQuota();
+                if (next) fetchQuota(true);
               },
             },
             statusOnly
               ? h("span", { style: { color: active.rateLimited ? "#f97316" : "#10b981", fontSize: "10px", lineHeight: 1 } }, "●")
               : renderDualRingSvg(h, active.fiveHour, active.weekly, 18),
-            h("span", null, statusOnly ? (active.rateLimited ? "限流" : "在线") : `${primaryPct}%`),
+            h("span", null, statusOnly ? (active.rateLimited ? "限流" : "在线") : (active.inCooldown ? "冷却" : `${primaryPct}%`)),
           ),
           h(QuotaDetailPopover, {
             open,
@@ -1613,7 +1824,7 @@ window.__ModuleLoader__.load({
             data,
             loading,
             onClose: () => setOpen(false),
-            onRefresh: fetchQuota,
+            onRefresh: () => fetchQuota(true),
           }),
         );
       }
@@ -1630,13 +1841,15 @@ window.__ModuleLoader__.load({
         if (typeof window !== "undefined" && typeof window.EventSource === "function") {
           try {
             const es = new window.EventSource("/api/dsh-go-effort/host-reload-stream");
-            es.addEventListener("reload", () => {
+            const onReload = () => {
               try {
                 window.location.reload();
               } catch {}
-            });
+            };
+            es.addEventListener("reload", onReload);
             disposers.push(() => {
               try {
+                es.removeEventListener?.("reload", onReload);
                 es.close();
               } catch {}
             });
@@ -1657,7 +1870,7 @@ window.__ModuleLoader__.load({
                 comps.QuotaRingComposerBadge,
               ),
             );
-            if (typeof offQuota === "function") disposers.push(offQuota);
+            pushDisposer(disposers, offQuota);
           } catch (err) {
             console.warn("[dsh-go-effort] failed to mount dge-quota-ring-badge slot:", err);
           }
@@ -1673,7 +1886,7 @@ window.__ModuleLoader__.load({
                 comps.SmartEffortComposerPill,
               ),
             );
-            if (typeof offSmart === "function") disposers.push(offSmart);
+            pushDisposer(disposers, offSmart);
           } catch (err) {
             console.warn("[dsh-go-effort] failed to mount dge-smart-effort-pill slot:", err);
           }
@@ -1689,7 +1902,7 @@ window.__ModuleLoader__.load({
                 comps.WebGeminiComposerPill,
               ),
             );
-            if (typeof offRight === "function") disposers.push(offRight);
+            pushDisposer(disposers, offRight);
           } catch (err) {
             console.warn("[dsh-go-effort] failed to mount conversation.input.right slot:", err);
           }
@@ -1705,7 +1918,7 @@ window.__ModuleLoader__.load({
                 comps.WebGeminiModelOption,
               ),
             );
-            if (typeof offModelOpt === "function") disposers.push(offModelOpt);
+            pushDisposer(disposers, offModelOpt);
           } catch (err) {
             console.warn("[dsh-go-effort] failed to mount conversation.input.model.options slot:", err);
           }

@@ -281,3 +281,68 @@ test("force restart writes checkpoint and new boot auto-resumes interrupted sess
   newController.dispose();
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
+
+test("createHostOpsController deduplicates concurrent update checks and expires cache after TTL", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-host-sf-"));
+  const fakeApp = path.join(tmpDir, "DeepSeek Harness.app");
+  fs.mkdirSync(path.join(fakeApp, "Contents", "Resources"), { recursive: true });
+  fs.writeFileSync(
+    path.join(fakeApp, "Contents", "Info.plist"),
+    `<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleShortVersionString</key><string>0.2.2</string></dict></plist>`
+  );
+
+  let now = 1_700_000_000_000;
+  let fetchCalls = 0;
+  let releaseFetch = null;
+  const controller = createHostOpsController({
+    appPath: fakeApp,
+    cacheDir: path.join(tmpDir, "cache"),
+    resumeBootDelayMs: -1,
+    includeWebGeminiQueue: false,
+    nowFn: () => now,
+    fetchImpl: () => {
+      fetchCalls += 1;
+      const callIdx = fetchCalls;
+      return new Promise((resolve) => {
+        releaseFetch = () =>
+          resolve({
+            ok: true,
+            status: 200,
+            text: async () => `version: 0.2.${2 + callIdx}\nreleaseDate: '2026-12-07T08:00:00.000Z'\n`
+          });
+      });
+    }
+  });
+
+  // 1) 5 个并发 checkUpdate 必须单飞合流成 1 次外网请求
+  const pending = [
+    controller.getStatus({ checkUpdate: true }),
+    controller.getStatus({ checkUpdate: true }),
+    controller.getStatus({ checkUpdate: true }),
+    controller.getStatus({ checkUpdate: true }),
+    controller.getStatus({ checkUpdate: true })
+  ];
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(fetchCalls, 1, "并发 checkUpdate 必须单飞去重");
+  releaseFetch();
+  const results = await Promise.all(pending);
+  assert.ok(results.every((r) => r.latestVersion === "0.2.3"));
+
+  // 2) TTL 内不传 checkUpdate 命中缓存（0 次新请求）
+  now += 60_000;
+  const cachedRes = await controller.getStatus({ checkUpdate: false });
+  assert.equal(fetchCalls, 1);
+  assert.equal(cachedRes.latestVersion, "0.2.3");
+
+  // 3) 超过 5 分钟 TTL 后，不传 checkUpdate 也会自动刷新
+  now += 5 * 60_000;
+  const pExpired = controller.getStatus({ checkUpdate: false });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(fetchCalls, 2);
+  releaseFetch();
+  const refreshedRes = await pExpired;
+  assert.equal(refreshedRes.latestVersion, "0.2.4");
+
+  controller.dispose();
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});

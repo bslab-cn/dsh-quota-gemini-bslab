@@ -3737,3 +3737,303 @@ test("readAgyPoolQuotaSummary 动态融合 omni-link 多池余量，退订池自
   assert.equal(formatEffortLabel("persistent", "Persistent", "zh"), "持久深挖 (persistent)");
 });
 
+test("第2轮：client.js 轮询单飞、并发乱序防覆盖、切后台静默、卸载清理与周余量优先徽章", async () => {
+  const clientCode = fs.readFileSync(new URL("./client.js", import.meta.url), "utf8");
+  const comps = {};
+  const slotDisposeSpy = { count: 0 };
+  let esClosed = false;
+  let esRemoved = false;
+  const intervals = new Map();
+  let nextTimerId = 1;
+  const docListeners = new Map();
+  const winListeners = new Map();
+  const fetchCalls = [];
+  const pendingGets = [];
+
+  let currentHooksTarget = null;
+  const reactProxy = {
+    Fragment: "Fragment",
+    createElement: (type, props, ...children) => ({ type, props: props || {}, children }),
+    useState: (...args) => currentHooksTarget.useState(...args),
+    useRef: (...args) => currentHooksTarget.useRef(...args),
+    useCallback: (...args) => currentHooksTarget.useCallback(...args),
+    useEffect: (...args) => currentHooksTarget.useEffect(...args)
+  };
+
+  function createHooksRuntime() {
+    const states = [];
+    const refs = [];
+    const callbacks = [];
+    const effects = [];
+    let stateIdx = 0;
+    let refIdx = 0;
+    let cbIdx = 0;
+    let effectIdx = 0;
+    let currentComp = null;
+    let currentProps = null;
+    let lastTree = null;
+
+    const hooksImpl = {
+      useState(init) {
+        const idx = stateIdx++;
+        if (!(idx in states)) {
+          states[idx] = typeof init === "function" ? init() : init;
+        }
+        const setter = (val) => {
+          const next = typeof val === "function" ? val(states[idx]) : val;
+          states[idx] = next;
+        };
+        return [states[idx], setter];
+      },
+      useRef(init) {
+        const idx = refIdx++;
+        if (!(idx in refs)) refs[idx] = { current: init };
+        return refs[idx];
+      },
+      useCallback(fn, deps) {
+        const idx = cbIdx++;
+        const prev = callbacks[idx];
+        const changed = !prev || !deps || !prev.deps || deps.some((d, i) => d !== prev.deps[i]);
+        if (changed) {
+          callbacks[idx] = { fn, deps };
+        }
+        return callbacks[idx].fn;
+      },
+      useEffect(fn, deps) {
+        const idx = effectIdx++;
+        const prev = effects[idx];
+        const changed = !prev || !deps || !prev.deps || deps.some((d, i) => d !== prev.deps[i]);
+        if (changed) {
+          effects[idx] = { fn, deps, cleanup: prev?.cleanup, needsRun: true };
+        }
+      }
+    };
+
+    return {
+      render(comp, props) {
+        currentHooksTarget = hooksImpl;
+        currentComp = comp;
+        currentProps = props;
+        stateIdx = 0;
+        refIdx = 0;
+        cbIdx = 0;
+        effectIdx = 0;
+        lastTree = currentComp(currentProps);
+        for (const eff of effects) {
+          if (eff && eff.needsRun) {
+            eff.needsRun = false;
+            if (typeof eff.cleanup === "function") eff.cleanup();
+            eff.cleanup = eff.fn();
+          }
+        }
+        return lastTree;
+      },
+      unmount() {
+        for (const eff of effects) {
+          if (eff && typeof eff.cleanup === "function") {
+            eff.cleanup();
+            eff.cleanup = null;
+          }
+        }
+      },
+      getTree() {
+        return this.render(currentComp, currentProps);
+      }
+    };
+  }
+  const fakeDoc = {
+    hidden: false,
+    visibilityState: "visible",
+    head: { appendChild() {} },
+    body: {},
+    getElementById() { return null; },
+    createElement() { return { id: "", textContent: "", remove() {} }; },
+    addEventListener(ev, fn) {
+      if (!docListeners.has(ev)) docListeners.set(ev, new Set());
+      docListeners.get(ev).add(fn);
+    },
+    removeEventListener(ev, fn) {
+      docListeners.get(ev)?.delete(fn);
+    }
+  };
+
+  const sandbox = {
+    console,
+    AbortController,
+    URLSearchParams,
+    CustomEvent: class CustomEvent {
+      constructor(type, init = {}) {
+        this.type = type;
+        this.detail = init.detail;
+      }
+    },
+    setInterval(fn, ms) {
+      const id = nextTimerId++;
+      intervals.set(id, { fn, ms });
+      return id;
+    },
+    clearInterval(id) {
+      intervals.delete(id);
+    },
+    document: fakeDoc,
+    fetch(url, init = {}) {
+      fetchCalls.push({ url: String(url), method: init.method || "GET", signal: init.signal });
+      if (String(url).startsWith("/api/dsh-go-effort/effort-mode") && (!init.method || init.method === "GET")) {
+        return new Promise((resolve, reject) => {
+          const entry = {
+            url,
+            signal: init.signal,
+            resolve: (payload) => resolve({ ok: true, status: 200, json: async () => payload }),
+            reject
+          };
+          init.signal?.addEventListener?.("abort", () => reject(new Error("aborted")));
+          pendingGets.push(entry);
+        });
+      }
+      if (String(url).startsWith("/api/dsh-go-effort/effort-mode") && init.method === "POST") {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: async () => ({ ok: true, mode: "smart", smartEnabled: true, lastDecision: null })
+        });
+      }
+      if (String(url).startsWith("/api/dsh-go-effort/quota")) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            available: true,
+            activeFamily: "anthropic",
+            active: {
+              key: "anthropic",
+              label: "Anthropic (Claude)",
+              fiveHour: 100,
+              weekly: 8,
+              fiveHourReset: "",
+              weeklyReset: "2天后重置",
+              inCooldown: false
+            },
+            families: [
+              { key: "anthropic", label: "Anthropic (Claude)", fiveHour: 100, weekly: 8 }
+            ]
+          })
+        });
+      }
+      return Promise.resolve({ ok: true, status: 200, json: async () => ({ ok: true }) });
+    },
+    window: {
+      location: { pathname: "/session-r2test", search: "", hash: "" },
+      innerWidth: 1200,
+      innerHeight: 800,
+      setInterval(fn, ms) {
+        const id = nextTimerId++;
+        intervals.set(id, { fn, ms });
+        return id;
+      },
+      clearInterval(id) {
+        intervals.delete(id);
+      },
+      addEventListener(ev, fn) {
+        if (!winListeners.has(ev)) winListeners.set(ev, new Set());
+        winListeners.get(ev).add(fn);
+      },
+      removeEventListener(ev, fn) {
+        winListeners.get(ev)?.delete(fn);
+      },
+      dispatchEvent(ev) {
+        for (const fn of winListeners.get(ev.type) || []) fn(ev);
+      },
+      EventSource: class FakeES {
+        addEventListener() {}
+        removeEventListener() { esRemoved = true; }
+        close() { esClosed = true; }
+      },
+      __ModuleLoader__: {
+        load({ factory }) {
+          const mod = factory((id) => {
+            if (id === "react") return reactProxy;
+            if (id === "react-dom") return { createPortal: (node) => node };
+            throw new Error(`unexpected require: ${id}`);
+          });
+          sandbox.__loadedMod = mod;
+        }
+      }
+    }
+  };
+
+  vm.runInNewContext(clientCode, sandbox, { filename: "client.js" });
+  let appCleanup = null;
+  sandbox.__loadedMod.apply({
+    slots: {
+      inject(_name, fn) { return fn(); },
+      register(meta, comp) {
+        comps[meta.id] = comp;
+        return { dispose() { slotDisposeSpy.count += 1; } };
+      }
+    },
+    effect(fn) { appCleanup = fn(); }
+  });
+
+  // 1) SmartEffortComposerPill 乱序防覆盖 + 切后台静默 + 卸载清理
+  const smartRt = createHooksRuntime();
+
+  const btn1 = smartRt.render(comps["dge-smart-effort-pill"], {});
+  assert.equal(pendingGets.length, 1, "首次挂载发出 1 次 GET");
+  const slowInitialGet = pendingGets[0];
+
+  // 用户在慢 GET 尚未返回时点击切换（POST -> smartEnabled: true）
+  await btn1.props.onClick();
+  await Promise.resolve();
+  assert.equal(slowInitialGet.signal?.aborted, true, "POST 修改前必须 Abort 在途旧 GET");
+
+  // 模拟旧慢 GET 即使强行 resolve 旧状态（smartEnabled: false），也因 seq 过期绝不回滚覆盖新状态
+  slowInitialGet.resolve({ ok: true, mode: "auto", smartEnabled: false });
+  await new Promise((r) => setTimeout(r, 5));
+  const btnAfterPost = smartRt.getTree();
+  assert.equal(btnAfterPost.props["aria-pressed"], "true", "旧 GET 晚到绝不能覆盖用户刚切换的新状态");
+
+  // 切后台（document.hidden = true）时定时器触发不发任何请求
+  const beforeHiddenCount = fetchCalls.length;
+  fakeDoc.hidden = true;
+  fakeDoc.visibilityState = "hidden";
+  for (const { fn } of intervals.values()) fn();
+  assert.equal(fetchCalls.length, beforeHiddenCount, "后台不可见时轮询必须静默 0 请求");
+
+  // 切回前台触发可见唤醒（visibilitychange）
+  fakeDoc.hidden = false;
+  fakeDoc.visibilityState = "visible";
+  for (const fn of docListeners.get("visibilitychange") || []) fn();
+  assert.ok(fetchCalls.length > beforeHiddenCount, "切回前台应恢复同步刷新");
+
+  // 2) Outsource 双组件共享同 sessionId 单飞去重（2 个组件挂载仅发出 1 次 GET）
+  const outPillRt = createHooksRuntime();
+  const outOptRt = createHooksRuntime();
+  const beforeOutCount = fetchCalls.filter((c) => c.url.startsWith("/api/dsh-go-effort/outsource")).length;
+  outPillRt.render(comps["dge-web-gemini-pill"], { sessionId: "session-shared" });
+  outOptRt.render(comps["dge-web-gemini-option"], { sessionId: "session-shared" });
+  const afterOutCount = fetchCalls.filter((c) => c.url.startsWith("/api/dsh-go-effort/outsource")).length;
+  assert.equal(afterOutCount - beforeOutCount, 1, "同 sessionId 的双组件并发挂载必须单飞合流为 1 次 GET");
+
+  // 3) QuotaRingComposerBadge 周余量优先防 5h=100% 假象
+  const quotaRt = createHooksRuntime();
+  quotaRt.render(comps["dge-quota-ring-badge"], { sessionId: "session-r2test" });
+  await new Promise((r) => setTimeout(r, 10));
+  const quotaTree = quotaRt.getTree();
+  const badgeBtn = quotaTree.children[0];
+  assert.ok(badgeBtn.props.className.includes("is-low"), "weekly=8% 必须亮红警报");
+  assert.equal(badgeBtn.children[1].children[0], "8%", "5h=100% 但周余量=8% 时，徽章文本必须优先显示 8% 而非 100%");
+
+  // 4) 完整卸载清理：组件 unmount + appCleanup（支持 { dispose } 对象 + EventSource + 定时器 + 监听器全清）
+  smartRt.unmount();
+  outPillRt.unmount();
+  outOptRt.unmount();
+  quotaRt.unmount();
+  appCleanup();
+  assert.equal(intervals.size, 0, "卸载后所有 setInterval 必须清空无泄漏");
+  assert.equal(docListeners.get("visibilitychange")?.size || 0, 0, "document visibilitychange 监听必须移除");
+  assert.equal(slotDisposeSpy.count, 4, "{ dispose } 对象形式插槽句柄也必须被清理");
+  assert.equal(esClosed, true);
+  assert.equal(esRemoved, true);
+});
+

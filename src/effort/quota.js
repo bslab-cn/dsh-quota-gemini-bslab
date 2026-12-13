@@ -5,6 +5,52 @@ import path from "node:path";
 export const DEFAULT_AGY_POOL_PATH = path.join(os.homedir(), ".dsh", "agy-accounts", "pool.json");
 export const DEFAULT_OMNI_QUOTA_PATH = path.join(os.homedir(), ".dsh", "omni-link", "quotas.json");
 export const CACHE_WARM_WINDOW_MS = 5 * 60_000;
+export const DEFAULT_QUOTA_CACHE_TTL_MS = 2_000;
+export const DEFAULT_QUOTA_LKG_MAX_AGE_MS = 5 * 60_000;
+
+export function parseTimestampMs(raw) {
+  if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) {
+    return raw < 1e12 ? raw * 1000 : raw;
+  }
+  if (typeof raw === "string" && raw.trim()) {
+    const trimmed = raw.trim();
+    if (/^\d+(\.\d+)?$/.test(trimmed)) {
+      const n = Number(trimmed);
+      if (Number.isFinite(n) && n > 0) return n < 1e12 ? n * 1000 : n;
+    }
+    const ts = Date.parse(trimmed);
+    if (Number.isFinite(ts) && ts > 0) return ts;
+  }
+  return null;
+}
+
+export function evaluateCooldownState(entry, now = Date.now()) {
+  if (!entry || typeof entry !== "object") {
+    return { inCooldown: false, cooldownUntil: "", cooldownUntilMs: null, cooldownRemainingMs: 0 };
+  }
+  const untilMs = parseTimestampMs(entry.cooldownUntil ?? entry.until ?? entry.expiresAt);
+  if (untilMs === null) {
+    return { inCooldown: false, cooldownUntil: "", cooldownUntilMs: null, cooldownRemainingMs: 0 };
+  }
+  const remainingMs = untilMs - now;
+  const untilIso = new Date(untilMs).toISOString();
+  if (remainingMs <= 0) {
+    return {
+      inCooldown: false,
+      cooldownUntil: untilIso,
+      cooldownUntilMs: untilMs,
+      cooldownRemainingMs: 0,
+      expired: true
+    };
+  }
+  return {
+    inCooldown: true,
+    cooldownUntil: untilIso,
+    cooldownUntilMs: untilMs,
+    cooldownRemainingMs: remainingMs,
+    expired: false
+  };
+}
 
 export function formatCacheWarmthStatus(tracker, now = Date.now()) {
   if (!tracker || !tracker.lastCallAt) {
@@ -52,154 +98,474 @@ function bucketResetWindow(isoStr, bucketMs, now) {
   return String(Math.floor(diffMs / bucketMs));
 }
 
-export function readOmniQuotaPools(omniQuotaPath = DEFAULT_OMNI_QUOTA_PATH, now = Date.now()) {
+function getFileStatSignature(filePath) {
+  if (!filePath) return null;
   try {
-    if (!omniQuotaPath || !fs.existsSync(omniQuotaPath)) return [];
-    const raw = JSON.parse(fs.readFileSync(omniQuotaPath, "utf8"));
-    const pools = raw?.pools && typeof raw.pools === "object" ? Object.values(raw.pools) : [];
-    const out = [];
-    for (const p of pools) {
-      if (!p || typeof p !== "object" || p.available === false) continue;
-      const key = String(p.family || p.key || "").trim();
-      if (!key) continue;
-      const fiveHour = typeof p.fiveHour === "number" && Number.isFinite(p.fiveHour)
-        ? Math.max(0, Math.min(100, Math.round(p.fiveHour)))
-        : null;
-      const weekly = typeof p.weekly === "number" && Number.isFinite(p.weekly)
-        ? Math.max(0, Math.min(100, Math.round(p.weekly)))
-        : null;
-      out.push({
-        key,
-        poolKey: String(p.key || key),
-        provider: String(p.provider || p.key || ""),
-        label: String(p.label || p.key || key),
-        source: "omni",
-        fiveHour,
-        fiveHourReset: formatResetCountdown(p.fiveHourResetAt, now),
-        fiveHourResetAt: typeof p.fiveHourResetAt === "string" ? p.fiveHourResetAt : "",
-        weekly,
-        weeklyReset: formatResetCountdown(p.weeklyResetAt, now),
-        weeklyResetAt: typeof p.weeklyResetAt === "string" ? p.weeklyResetAt : "",
-        note: typeof p.note === "string" ? p.note : "",
-        rateLimited: Boolean(p.rateLimited),
-        statusOnly: fiveHour === null && weekly === null
-      });
+    const st = fs.statSync(filePath, { bigint: true });
+    return `${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`;
+  } catch (err) {
+    if (err && (err.code === "ENOENT" || err.code === "ENOTDIR")) {
+      return null;
     }
-    return out;
-  } catch {
-    return [];
+    try {
+      const st = fs.statSync(filePath);
+      return `${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`;
+    } catch {
+      return null;
+    }
   }
 }
 
-export function readAgyPoolQuotaSummary(poolPath = DEFAULT_AGY_POOL_PATH, now = Date.now(), omniQuotaPath) {
-  try {
+function normalizePercent(val) {
+  if (typeof val !== "number" || !Number.isFinite(val)) return null;
+  return Math.max(0, Math.min(100, Math.round(val)));
+}
+
+function normalizeFractionToPercent(val) {
+  if (typeof val !== "number" || !Number.isFinite(val)) return null;
+  return Math.max(0, Math.min(100, Math.round(val * 100)));
+}
+
+function computeEffectiveQuotaFields({ fiveHour, fiveHourResetAt, weekly, weeklyResetAt, cooldownState, explicitRateLimited, now }) {
+  const fiveHourResetTs = parseTimestampMs(fiveHourResetAt);
+  const weeklyResetTs = parseTimestampMs(weeklyResetAt);
+  const fiveHourResetPassed = Boolean(fiveHourResetTs !== null && fiveHourResetTs <= now);
+  const weeklyResetPassed = Boolean(weeklyResetTs !== null && weeklyResetTs <= now);
+
+  const effectiveFiveHour = fiveHourResetPassed && fiveHour !== null && fiveHour <= 5 ? 100 : fiveHour;
+  const effectiveWeekly = weeklyResetPassed && weekly !== null && weekly <= 5 ? 100 : weekly;
+  const inCooldown = Boolean(cooldownState?.inCooldown);
+
+  // 若显式标记 rateLimited 但附带的冷却时间戳已过期，则视为限流已解除；否则保留显式限流状态
+  const hasExpiredCooldown = Boolean(cooldownState && cooldownState.cooldownUntilMs !== null && !inCooldown);
+  const rateLimited = inCooldown || (Boolean(explicitRateLimited) && !hasExpiredCooldown);
+
+  const primaryPercent = effectiveWeekly !== null ? effectiveWeekly : effectiveFiveHour;
+  const validPercents = [effectiveFiveHour, effectiveWeekly].filter((v) => typeof v === "number");
+  const bottleneckPercent = validPercents.length > 0 ? Math.min(...validPercents) : null;
+  const weeklyExhausted = effectiveWeekly !== null && effectiveWeekly <= 5;
+
+  return {
+    effectiveFiveHour,
+    effectiveWeekly,
+    fiveHourResetPassed,
+    weeklyResetPassed,
+    inCooldown,
+    cooldownUntil: inCooldown ? cooldownState.cooldownUntil : "",
+    cooldownRemainingMs: inCooldown ? cooldownState.cooldownRemainingMs : 0,
+    rateLimited,
+    primaryPercent,
+    bottleneckPercent,
+    weeklyExhausted
+  };
+}
+
+function parseOmniQuotaObject(raw, now = Date.now()) {
+  const pools = raw?.pools && typeof raw.pools === "object" ? Object.values(raw.pools) : [];
+  const out = [];
+  for (const p of pools) {
+    if (!p || typeof p !== "object" || p.available === false) continue;
+    const poolKey = String(p.key || p.provider || "").trim();
+    const isFreePool = /free/i.test(poolKey) || /free/i.test(String(p.planType || "")) || p.family === "local" || p.family === "google-free";
+    // 免费独立池保留独立 key，绝不按 family 覆盖反重力付费 Google 主池的真实周余量
+    const key = isFreePool ? (poolKey || String(p.family || "").trim()) : String(p.family || poolKey).trim();
+    if (!key) continue;
+
+    const fiveHour = normalizePercent(p.fiveHour);
+    const weekly = normalizePercent(p.weekly);
+    const fiveHourResetAt = typeof p.fiveHourResetAt === "string" ? p.fiveHourResetAt : "";
+    const weeklyResetAt = typeof p.weeklyResetAt === "string" ? p.weeklyResetAt : "";
+    const cooldownState = evaluateCooldownState(p.cooldownUntil ? { cooldownUntil: p.cooldownUntil } : p.cooldown, now);
+    const eff = computeEffectiveQuotaFields({
+      fiveHour,
+      fiveHourResetAt,
+      weekly,
+      weeklyResetAt,
+      cooldownState,
+      explicitRateLimited: p.rateLimited,
+      now
+    });
+
+    const noteParts = [];
+    if (typeof p.note === "string" && p.note.trim()) noteParts.push(p.note.trim());
+    if (eff.inCooldown) {
+      const mins = Math.max(1, Math.ceil(eff.cooldownRemainingMs / 60_000));
+      noteParts.push(`冷却中（约${mins}分后恢复）`);
+    }
+
+    out.push({
+      key,
+      poolKey: String(p.key || key),
+      provider: String(p.provider || p.key || ""),
+      label: String(p.label || p.key || key),
+      source: "omni",
+      fiveHour,
+      fiveHourReset: formatResetCountdown(fiveHourResetAt, now),
+      fiveHourResetAt,
+      weekly,
+      weeklyReset: formatResetCountdown(weeklyResetAt, now),
+      weeklyResetAt,
+      effectiveFiveHour: eff.effectiveFiveHour,
+      effectiveWeekly: eff.effectiveWeekly,
+      fiveHourResetPassed: eff.fiveHourResetPassed,
+      weeklyResetPassed: eff.weeklyResetPassed,
+      primaryPercent: eff.primaryPercent,
+      bottleneckPercent: eff.bottleneckPercent,
+      weeklyExhausted: eff.weeklyExhausted,
+      inCooldown: eff.inCooldown,
+      cooldownUntil: eff.cooldownUntil,
+      note: noteParts.join(" · "),
+      rateLimited: eff.rateLimited,
+      statusOnly: fiveHour === null && weekly === null
+    });
+  }
+  return out;
+}
+
+function parseAgyPoolObject(raw, now = Date.now()) {
+  const accounts = Array.isArray(raw?.accounts) ? raw.accounts.filter((a) => a && a.enabled !== false) : [];
+  const accountCount = accounts.length;
+  let accId = "";
+  const families = [];
+
+  if (accounts.length > 0) {
+    const activeId = raw?.activeAccountIds?.google ?? raw?.lastActiveAccountId ?? raw?.primaryAccountId;
+    const acc = accounts.find((a) => a.id === activeId) ?? accounts[0];
+    accId = String(acc?.id ?? "");
+    const quotas = acc?.quotas && typeof acc.quotas === "object" ? acc.quotas : {};
+    const cooldowns = acc?.cooldowns && typeof acc.cooldowns === "object" ? acc.cooldowns : {};
+    const familyOrder = [
+      { key: "google", label: "Google (Gemini)" },
+      { key: "anthropic", label: "Anthropic (Claude)" },
+      { key: "openai", label: "OpenAI" }
+    ];
+    for (const f of familyOrder) {
+      const q = quotas[f.key];
+      if (!q || typeof q !== "object") continue;
+      const fiveHour = normalizeFractionToPercent(q.remainingFraction);
+      const weekly = normalizeFractionToPercent(q.weeklyFraction);
+      if (fiveHour === null && weekly === null) continue;
+
+      const fiveHourResetAt = typeof q.resetTime === "string" ? q.resetTime : "";
+      const weeklyResetAt = typeof q.weeklyResetTime === "string" ? q.weeklyResetTime : "";
+      const cooldownState = evaluateCooldownState(cooldowns[f.key], now);
+      const eff = computeEffectiveQuotaFields({
+        fiveHour,
+        fiveHourResetAt,
+        weekly,
+        weeklyResetAt,
+        cooldownState,
+        explicitRateLimited: false,
+        now
+      });
+
+      const noteParts = [];
+      if (eff.inCooldown) {
+        const mins = Math.max(1, Math.ceil(eff.cooldownRemainingMs / 60_000));
+        noteParts.push(`冷却中（约${mins}分后恢复）`);
+      }
+
+      families.push({
+        key: f.key,
+        label: f.label,
+        source: "agy",
+        fiveHour,
+        fiveHourReset: formatResetCountdown(fiveHourResetAt, now),
+        fiveHourResetAt,
+        weekly,
+        weeklyReset: formatResetCountdown(weeklyResetAt, now),
+        weeklyResetAt,
+        effectiveFiveHour: eff.effectiveFiveHour,
+        effectiveWeekly: eff.effectiveWeekly,
+        fiveHourResetPassed: eff.fiveHourResetPassed,
+        weeklyResetPassed: eff.weeklyResetPassed,
+        primaryPercent: eff.primaryPercent,
+        bottleneckPercent: eff.bottleneckPercent,
+        weeklyExhausted: eff.weeklyExhausted,
+        inCooldown: eff.inCooldown,
+        cooldownUntil: eff.cooldownUntil,
+        rateLimited: eff.rateLimited,
+        note: noteParts.join(" · ")
+      });
+    }
+  }
+
+  return { accountCount, accId, families };
+}
+
+/**
+ * 统一跨插件额度状态总线：
+ * 1. 基于文件 inode/size/ns-mtime 签名与短 TTL 缓存消除多头重复读盘与 JSON 解析风暴；
+ * 2. 独立文件的 Last-Known-Good 容错回退，损坏/半写 JSON 时绝不闪退归零；
+ * 3. 异步单飞合流（in-flight dedupe），防止前端并发拉取或状态查询触发重复探测。
+ */
+export function createQuotaStateBus({
+  ttlMs = DEFAULT_QUOTA_CACHE_TTL_MS,
+  lkgMaxAgeMs = DEFAULT_QUOTA_LKG_MAX_AGE_MS,
+  wallNowFn = () => Date.now()
+} = {}) {
+  const fileCache = new Map();
+  const summaryCache = new Map();
+  const inFlightSummaries = new Map();
+
+  function invalidate() {
+    fileCache.clear();
+    summaryCache.clear();
+  }
+
+  function readJsonResilient(filePath, { forceRefresh = false } = {}) {
+    if (!filePath) {
+      return { exists: false, data: null, statSig: "empty", degraded: false };
+    }
+    const wallNow = wallNowFn();
+    const statSig = getFileStatSignature(filePath);
+    if (!statSig) {
+      fileCache.delete(filePath);
+      return { exists: false, data: null, statSig: "missing", degraded: false };
+    }
+    const prev = fileCache.get(filePath);
+    if (
+      !forceRefresh &&
+      prev &&
+      prev.statSig === statSig &&
+      wallNow - prev.readAt < ttlMs &&
+      prev.data !== undefined
+    ) {
+      return {
+        exists: true,
+        data: prev.data,
+        statSig,
+        degraded: Boolean(prev.degraded)
+      };
+    }
+
+    try {
+      const parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
+      if (!parsed || typeof parsed !== "object") {
+        throw new Error("invalid json root");
+      }
+      fileCache.set(filePath, {
+        statSig,
+        readAt: wallNow,
+        data: parsed,
+        degraded: false,
+        lastGoodData: parsed,
+        lastGoodAt: wallNow
+      });
+      return { exists: true, data: parsed, statSig, degraded: false };
+    } catch {
+      if (prev && prev.lastGoodData && wallNow - prev.lastGoodAt <= lkgMaxAgeMs) {
+        fileCache.set(filePath, {
+          ...prev,
+          statSig,
+          readAt: wallNow,
+          data: prev.lastGoodData,
+          degraded: true
+        });
+        return {
+          exists: true,
+          data: prev.lastGoodData,
+          statSig,
+          degraded: true
+        };
+      }
+      return { exists: true, data: null, statSig, degraded: true };
+    }
+  }
+
+  function readOmniPools(omniQuotaPath = DEFAULT_OMNI_QUOTA_PATH, now = wallNowFn(), opts = {}) {
+    try {
+      const res = readJsonResilient(omniQuotaPath, opts);
+      if (!res.exists || !res.data) return [];
+      return parseOmniQuotaObject(res.data, now);
+    } catch {
+      return [];
+    }
+  }
+
+  function readSummary(poolPath = DEFAULT_AGY_POOL_PATH, now = wallNowFn(), omniQuotaPath, opts = {}) {
+    try {
+      const resolvedOmniPath = omniQuotaPath !== undefined
+        ? omniQuotaPath
+        : (poolPath === DEFAULT_AGY_POOL_PATH ? DEFAULT_OMNI_QUOTA_PATH : "");
+
+      const wallNow = wallNowFn();
+      const evalSec = Math.floor(now / 1000);
+      const poolSig = poolPath ? (getFileStatSignature(poolPath) || "missing") : "empty";
+      const omniSig = resolvedOmniPath ? (getFileStatSignature(resolvedOmniPath) || "missing") : "empty";
+      const cacheKey = `${poolPath || ""}|${resolvedOmniPath || ""}|${evalSec}`;
+
+      const cached = summaryCache.get(cacheKey);
+      if (
+        !opts.forceRefresh &&
+        cached &&
+        cached.poolSig === poolSig &&
+        cached.omniSig === omniSig &&
+        wallNow - cached.cachedAt < ttlMs
+      ) {
+        return cached.value;
+      }
+
+      const poolRes = readJsonResilient(poolPath, opts);
+      const agyParsed = poolRes.data ? parseAgyPoolObject(poolRes.data, now) : { accountCount: 0, accId: "", families: [] };
+      const families = [...agyParsed.families];
+      const accountCount = agyParsed.accountCount;
+      const accId = agyParsed.accId;
+
+      const omniRes = resolvedOmniPath ? readJsonResilient(resolvedOmniPath, opts) : { exists: false, data: null, degraded: false };
+      const omniPools = omniRes.data ? parseOmniQuotaObject(omniRes.data, now) : [];
+      const degraded = Boolean(poolRes.degraded || omniRes.degraded);
+
+      // 仅当独立 Claude 池真正活跃且有真实数值（非 statusOnly）时才替换隐藏反重力自带 Claude
+      const hasValidStandaloneAnthropic = omniPools.some(
+        (op) => op.key === "anthropic" && !op.statusOnly && (op.weekly !== null || op.fiveHour !== null)
+      );
+
+      for (const op of omniPools) {
+        const isFreePool = /free/i.test(String(op.poolKey || "")) || op.key === "local" || op.key === "local-free" || op.key === "gemini-free";
+        const existingIdx = isFreePool
+          ? families.findIndex((f) => f.poolKey === op.poolKey || f.key === op.key)
+          : families.findIndex((f) => f.key === op.key);
+        if (existingIdx >= 0) {
+          // 若同 key 覆盖且为状态占位（无数值），不抹掉已有真实 AGY 数值
+          if (op.statusOnly && !families[existingIdx].statusOnly) {
+            continue;
+          }
+          families[existingIdx] = { ...op };
+        } else {
+          families.push(op);
+        }
+      }
+
+      if (resolvedOmniPath && hasValidStandaloneAnthropic) {
+        for (let i = families.length - 1; i >= 0; i -= 1) {
+          if (families[i].key === "anthropic" && families[i].source === "agy") {
+            families.splice(i, 1);
+          }
+        }
+      }
+
+      if (families.length === 0) {
+        summaryCache.set(cacheKey, { poolSig, omniSig, cachedAt: wallNow, value: null });
+        if (summaryCache.size > 32) {
+          const oldest = summaryCache.keys().next().value;
+          if (oldest !== undefined) summaryCache.delete(oldest);
+        }
+        return null;
+      }
+
+      const primary = families.find((f) => f.key === "google") ?? families.find((f) => !f.statusOnly) ?? families[0] ?? null;
+      const compactParts = [];
+      const weeklyFirstInCompact = Boolean(
+        primary &&
+        primary.weekly !== null &&
+        primary.weekly !== undefined &&
+        (primary.weekly <= 20 || primary.inCooldown || primary.fiveHour === null || primary.fiveHour === undefined)
+      );
+      if (weeklyFirstInCompact) {
+        const rw = primary.weeklyReset ? `(${primary.weeklyReset})` : "";
+        compactParts.push(`周 ${primary.weekly}%${rw}`);
+        if (primary?.fiveHour !== null && primary?.fiveHour !== undefined) {
+          const r5 = primary.fiveHourReset ? `(${primary.fiveHourReset})` : "";
+          compactParts.push(`5h ${primary.fiveHour}%${r5}`);
+        }
+      } else {
+        if (primary?.fiveHour !== null && primary?.fiveHour !== undefined) {
+          const r5 = primary.fiveHourReset ? `(${primary.fiveHourReset})` : "";
+          compactParts.push(`5h ${primary.fiveHour}%${r5}`);
+        }
+        if (primary?.weekly !== null && primary?.weekly !== undefined) {
+          const rw = primary.weeklyReset ? `(${primary.weeklyReset})` : "";
+          compactParts.push(`周 ${primary.weekly}%${rw}`);
+        }
+      }
+      if (primary?.inCooldown) {
+        compactParts.push("冷却中");
+      }
+      const codexPool = families.find((f) => f.key === "openai" && f.source === "omni");
+      if (codexPool && typeof codexPool.weekly === "number") {
+        compactParts.push(`Codex周 ${codexPool.weekly}%`);
+      }
+
+      const refreshKey = families
+        .map((f) => [
+          f.key,
+          f.source || "",
+          `5h:${f.fiveHour ?? "na"}`,
+          `5hb:${bucketResetWindow(f.fiveHourResetAt, 15 * 60_000, now)}`,
+          `wk:${f.weekly ?? "na"}`,
+          `wkb:${bucketResetWindow(f.weeklyResetAt, 60 * 60_000, now)}`,
+          f.inCooldown ? "cd" : "",
+          f.rateLimited ? "rl" : ""
+        ].join(":"))
+        .join("|") + `|acc:${accId}`;
+
+      const result = {
+        accountCount,
+        omniPoolCount: omniPools.length,
+        degraded,
+        primary,
+        compactTag: compactParts.join(" / "),
+        refreshKey,
+        families
+      };
+
+      summaryCache.set(cacheKey, { poolSig, omniSig, cachedAt: wallNow, value: result });
+      if (summaryCache.size > 32) {
+        const oldest = summaryCache.keys().next().value;
+        if (oldest !== undefined) summaryCache.delete(oldest);
+      }
+      return result;
+    } catch {
+      return null;
+    }
+  }
+
+  function readSummaryAsync(poolPath = DEFAULT_AGY_POOL_PATH, now = wallNowFn(), omniQuotaPath, opts = {}) {
     const resolvedOmniPath = omniQuotaPath !== undefined
       ? omniQuotaPath
       : (poolPath === DEFAULT_AGY_POOL_PATH ? DEFAULT_OMNI_QUOTA_PATH : "");
-
-    const families = [];
-    let accountCount = 0;
-    let accId = "";
-
-    if (poolPath && fs.existsSync(poolPath)) {
-      const raw = JSON.parse(fs.readFileSync(poolPath, "utf8"));
-      const accounts = Array.isArray(raw?.accounts) ? raw.accounts.filter((a) => a && a.enabled !== false) : [];
-      accountCount = accounts.length;
-      if (accounts.length > 0) {
-        const activeId = raw?.activeAccountIds?.google ?? raw?.lastActiveAccountId ?? raw?.primaryAccountId;
-        const acc = accounts.find((a) => a.id === activeId) ?? accounts[0];
-        accId = String(acc?.id ?? "");
-        const quotas = acc?.quotas && typeof acc.quotas === "object" ? acc.quotas : {};
-        const familyOrder = [
-          { key: "google", label: "Google (Gemini)" },
-          { key: "anthropic", label: "Anthropic (Claude)" },
-          { key: "openai", label: "OpenAI" }
-        ];
-        for (const f of familyOrder) {
-          const q = quotas[f.key];
-          if (!q || typeof q !== "object") continue;
-          const fiveHour = typeof q.remainingFraction === "number" && Number.isFinite(q.remainingFraction)
-            ? Math.max(0, Math.min(100, Math.round(q.remainingFraction * 100)))
-            : null;
-          const weekly = typeof q.weeklyFraction === "number" && Number.isFinite(q.weeklyFraction)
-            ? Math.max(0, Math.min(100, Math.round(q.weeklyFraction * 100)))
-            : null;
-          if (fiveHour === null && weekly === null) continue;
-          families.push({
-            key: f.key,
-            label: f.label,
-            source: "agy",
-            fiveHour,
-            fiveHourReset: formatResetCountdown(q.resetTime, now),
-            fiveHourResetAt: typeof q.resetTime === "string" ? q.resetTime : "",
-            weekly,
-            weeklyReset: formatResetCountdown(q.weeklyResetTime, now),
-            weeklyResetAt: typeof q.weeklyResetTime === "string" ? q.weeklyResetTime : ""
-          });
+    const evalSec = Math.floor(now / 1000);
+    const dedupeKey = `${poolPath || ""}|${resolvedOmniPath || ""}|${evalSec}|${opts.forceRefresh ? "1" : "0"}`;
+    if (inFlightSummaries.has(dedupeKey)) {
+      return inFlightSummaries.get(dedupeKey);
+    }
+    const promise = Promise.resolve()
+      .then(() => readSummary(poolPath, now, omniQuotaPath, opts))
+      .finally(() => {
+        if (inFlightSummaries.get(dedupeKey) === promise) {
+          inFlightSummaries.delete(dedupeKey);
         }
-      }
-    }
-
-    // 动态融合母舰实时存活池（退订下线的池不会出现在 quotas.json 中，自动隐身；
-    // 独立 Claude 与 Codex 直接替换反重力内带的同名家族，不再冗余显示反重力附带 Claude）
-    const omniPools = resolvedOmniPath ? readOmniQuotaPools(resolvedOmniPath, now) : [];
-    for (const op of omniPools) {
-      const existingIdx = families.findIndex((f) => f.key === op.key);
-      if (existingIdx >= 0) {
-        families[existingIdx] = { ...families[existingIdx], ...op };
-      } else {
-        families.push(op);
-      }
-    }
-
-    // 在真实运行环境（接入 omni-link 后），若反重力自带的 anthropic 未被独立池替换且无单独显示需求，自动收起避免混淆
-    if (resolvedOmniPath && omniPools.length > 0) {
-      for (let i = families.length - 1; i >= 0; i -= 1) {
-        if (families[i].key === "anthropic" && families[i].source === "agy") {
-          families.splice(i, 1);
-        }
-      }
-    }
-
-    if (families.length === 0) return null;
-
-    const primary = families.find((f) => f.key === "google") ?? families.find((f) => !f.statusOnly) ?? families[0] ?? null;
-    const compactParts = [];
-    if (primary?.fiveHour !== null && primary?.fiveHour !== undefined) {
-      const r5 = primary.fiveHourReset ? `(${primary.fiveHourReset})` : "";
-      compactParts.push(`5h ${primary.fiveHour}%${r5}`);
-    }
-    if (primary?.weekly !== null && primary?.weekly !== undefined) {
-      const rw = primary.weeklyReset ? `(${primary.weeklyReset})` : "";
-      compactParts.push(`周 ${primary.weekly}%${rw}`);
-    }
-    const codexPool = families.find((f) => f.key === "openai" && f.source === "omni");
-    if (codexPool && typeof codexPool.weekly === "number") {
-      compactParts.push(`Codex周 ${codexPool.weekly}%`);
-    }
-
-    const refreshKey = families
-      .map((f) => [
-        f.key,
-        `5h:${f.fiveHour ?? "na"}`,
-        `5hb:${bucketResetWindow(f.fiveHourResetAt, 15 * 60_000, now)}`,
-        `wk:${f.weekly ?? "na"}`,
-        `wkb:${bucketResetWindow(f.weeklyResetAt, 60 * 60_000, now)}`,
-        f.rateLimited ? "rl" : ""
-      ].join(":"))
-      .join("|") + `|acc:${accId}`;
-
-    return {
-      accountCount,
-      omniPoolCount: omniPools.length,
-      primary,
-      compactTag: compactParts.join(" / "),
-      refreshKey,
-      families
-    };
-  } catch {
-    return null;
+      });
+    inFlightSummaries.set(dedupeKey, promise);
+    return promise;
   }
+
+  return {
+    invalidate,
+    readOmniPools,
+    readSummary,
+    readSummaryAsync,
+    getInFlightCount: () => inFlightSummaries.size
+  };
+}
+
+export const defaultQuotaBus = createQuotaStateBus();
+
+export function invalidateQuotaCache() {
+  defaultQuotaBus.invalidate();
+}
+
+export function readOmniQuotaPools(omniQuotaPath = DEFAULT_OMNI_QUOTA_PATH, now = Date.now(), opts = {}) {
+  return defaultQuotaBus.readOmniPools(omniQuotaPath, now, opts);
+}
+
+export function readAgyPoolQuotaSummary(poolPath = DEFAULT_AGY_POOL_PATH, now = Date.now(), omniQuotaPath, opts = {}) {
+  return defaultQuotaBus.readSummary(poolPath, now, omniQuotaPath, opts);
+}
+
+export function readAgyPoolQuotaSummaryAsync(poolPath = DEFAULT_AGY_POOL_PATH, now = Date.now(), omniQuotaPath, opts = {}) {
+  return defaultQuotaBus.readSummaryAsync(poolPath, now, omniQuotaPath, opts);
 }
 
 export function formatQuotaMarkdown(summary) {
@@ -210,24 +576,25 @@ export function formatQuotaMarkdown(summary) {
   const titleParts = [];
   if (summary.accountCount > 0) titleParts.push(`AGY 账号池：${summary.accountCount} 个`);
   if (summary.omniPoolCount > 0) titleParts.push(`独立驱动池：${summary.omniPoolCount} 个`);
+  if (summary.degraded) titleParts.push("已启用最近有效缓存兜底");
   const lines = [
     `### 在线 AI 全池实时额度（${titleParts.join(" · ") || "动态探测"}）`,
     hasNotes
-      ? `| 模型池 | 5 小时剩余 | 5 小时重置 | 周剩余额度 | 周重置 | 说明 |`
-      : `| 模型家族 | 5 小时剩余 | 5 小时重置 | 周剩余额度 | 周重置 |`,
+      ? `| 模型池 | 周剩余额度 | 周重置 | 5 小时剩余 | 5 小时重置 | 说明 |`
+      : `| 模型家族 | 周剩余额度 | 周重置 | 5 小时剩余 | 5 小时重置 |`,
     hasNotes
       ? `| :--- | :--- | :--- | :--- | :--- | :--- |`
       : `| :--- | :--- | :--- | :--- | :--- |`
   ];
   for (const f of summary.families) {
-    const h5 = f.fiveHour === null ? "—" : `**${f.fiveHour}%**`;
-    const h5r = f.fiveHourReset || "—";
     const wk = f.weekly === null ? "—" : `**${f.weekly}%**`;
     const wkr = f.weeklyReset || "—";
+    const h5 = f.fiveHour === null ? "—" : `**${f.fiveHour}%**`;
+    const h5r = f.fiveHourReset || "—";
     if (hasNotes) {
-      lines.push(`| ${f.label} | ${h5} | ${h5r} | ${wk} | ${wkr} | ${f.note || "—"} |`);
+      lines.push(`| ${f.label} | ${wk} | ${wkr} | ${h5} | ${h5r} | ${f.note || "—"} |`);
     } else {
-      lines.push(`| ${f.label} | ${h5} | ${h5r} | ${wk} | ${wkr} |`);
+      lines.push(`| ${f.label} | ${wk} | ${wkr} | ${h5} | ${h5r} |`);
     }
   }
   return lines.join("\n");
