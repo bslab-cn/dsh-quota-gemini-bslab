@@ -90,6 +90,7 @@ export class BrowserOsMcpClient {
   async _postJsonRpc(payload, { signal, timeoutMs = 60_000, expectResponse = true } = {}) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(new Error(`BrowserOS MCP 请求超时 (${timeoutMs}ms)`)), timeoutMs);
+    timer.unref?.();
     const onOuterAbort = () => controller.abort(signal?.reason ?? new Error("aborted"));
     if (signal) {
       if (signal.aborted) {
@@ -115,7 +116,35 @@ export class BrowserOsMcpClient {
       const returnedSid = res.headers?.get?.("mcp-session-id");
       if (returnedSid) this.sessionId = returnedSid;
       const contentType = String(res.headers?.get?.("content-type") || "");
-      const rawText = await res.text();
+      const MAX_MCP_BODY_BYTES = 16 * 1024 * 1024;
+      let rawText = "";
+      if (res.body && typeof res.body.getReader === "function") {
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder("utf-8");
+        let bytesRead = 0;
+        try {
+          while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            if (value) {
+              bytesRead += value.byteLength;
+              if (bytesRead > MAX_MCP_BODY_BYTES) {
+                const remain = Math.max(0, MAX_MCP_BODY_BYTES - (bytesRead - value.byteLength));
+                if (remain > 0) rawText += decoder.decode(value.subarray(0, remain), { stream: false });
+                await reader.cancel().catch(() => {});
+                break;
+              }
+              rawText += decoder.decode(value, { stream: true });
+            }
+          }
+          rawText += decoder.decode();
+        } finally {
+          try { reader.releaseLock(); } catch {}
+        }
+      } else {
+        const rawTextFull = await res.text();
+        rawText = rawTextFull.length > MAX_MCP_BODY_BYTES ? rawTextFull.slice(0, MAX_MCP_BODY_BYTES) : rawTextFull;
+      }
       if (!res.ok) {
         const err = new Error(`BrowserOS MCP HTTP ${res.status}: ${rawText.slice(0, 240)}`);
         err.status = res.status;
@@ -215,7 +244,7 @@ export class BrowserOsMcpClient {
     throw new Error(`无法解析网页脚本返回结果：${rawText.slice(0, 320)}`);
   }
 
-  async readFullOutput(outputId, { signal } = {}) {
+  async readFullOutput(outputId, { signal, maxTotalChars = 2 * 1024 * 1024 } = {}) {
     let acc = "";
     let offset = 0;
     for (let i = 0; i < 12; i++) {
@@ -227,6 +256,10 @@ export class BrowserOsMcpClient {
       const chunk = Array.isArray(res?.content) ? res.content.map((c) => c?.text || "").join("") : "";
       if (!chunk) break;
       acc += chunk;
+      if (acc.length >= maxTotalChars) {
+        acc = acc.slice(0, maxTotalChars);
+        break;
+      }
       const nextMatch = chunk.match(/nextOffset[=:\s"]+([0-9]+)/);
       if (!nextMatch) break;
       const next = Number(nextMatch[1]);

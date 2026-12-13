@@ -68,6 +68,7 @@ export {
   HOST_OPS_API_PATH,
   HOST_RELOAD_STREAM_PATH,
   createHostOpsController,
+  isAllowedOrigin,
   installSmartEffortLlmStreamHook,
   handleEffortModeHttpRequest,
   inferQuotaFamilyFromModel,
@@ -116,12 +117,29 @@ export function checkDshConnectionRejection(connection, req) {
   return 401;
 }
 
+function isAllowedOrigin(req) {
+  const secFetchSite = String(req?.headers?.["sec-fetch-site"] || "").trim().toLowerCase();
+  if (secFetchSite === "cross-site") return false;
+  const origin = req?.headers?.origin;
+  if (!origin) return true;
+  if (origin === "null") return false;
+  if (origin.startsWith("dsh-app://")) return true;
+  try {
+    const parsed = new URL(origin);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+    return parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1" || parsed.hostname === "::1" || parsed.hostname === "[::1]";
+  } catch {
+    return false;
+  }
+}
+
 export function guardDshRouteHandler(connection, handler) {
   return (req, res) => {
     const rejection = checkDshConnectionRejection(connection, req);
     if (rejection !== undefined) {
       res.writeHead(rejection, {
         "Content-Type": "text/plain; charset=utf-8",
+        "X-Content-Type-Options": "nosniff",
         "Cache-Control": "no-store"
       });
       res.end(rejection === 401 ? "unauthorized" : "forbidden");
@@ -168,6 +186,7 @@ function sendEffortJson(res, status, data) {
   const body = JSON.stringify(data);
   res.writeHead(status, {
     "content-type": "application/json; charset=utf-8",
+    "x-content-type-options": "nosniff",
     "cache-control": "no-store"
   });
   res.end(body);
@@ -177,25 +196,39 @@ function readEffortJsonBody(req, maxBytes = 16 * 1024) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let size = 0;
+    let settled = false;
+    const fail = (message, status) => {
+      if (settled) return;
+      settled = true;
+      const err = new Error(message);
+      err.status = status;
+      reject(err);
+    };
     req.on("data", (chunk) => {
-      size += chunk.length;
+      if (settled) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), "utf8");
+      size += buf.length;
       if (size > maxBytes) {
-        reject(new Error("request body too large"));
-        req.destroy();
+        fail("request body too large", 413);
+        try { req.destroy?.(); } catch {}
         return;
       }
-      chunks.push(chunk);
+      chunks.push(buf);
     });
     req.on("end", () => {
+      if (settled) return;
+      settled = true;
       const raw = Buffer.concat(chunks).toString("utf8").trim();
       if (!raw) return resolve({});
       try {
         resolve(JSON.parse(raw));
       } catch {
-        reject(new Error("invalid JSON body"));
+        const err = new Error("invalid JSON body");
+        err.status = 400;
+        reject(err);
       }
     });
-    req.on("error", reject);
+    req.on("error", (err) => fail(err instanceof Error ? err.message : "read request failed", 400));
   });
 }
 
@@ -221,6 +254,10 @@ function formatEffortModePayload(runtimeState) {
 }
 
 function handleEffortModeHttpRequest(req, res, runtimeState, logFn = () => {}) {
+  if (!isAllowedOrigin(req)) {
+    sendEffortJson(res, 403, { ok: false, error: "forbidden cross-origin request" });
+    return Promise.resolve();
+  }
   const method = String(req?.method || "GET").toUpperCase();
   if (method === "GET") {
     sendEffortJson(res, 200, formatEffortModePayload(runtimeState));
@@ -246,7 +283,7 @@ function handleEffortModeHttpRequest(req, res, runtimeState, logFn = () => {}) {
         sendEffortJson(res, 200, formatEffortModePayload(runtimeState));
       })
       .catch((err) => {
-        sendEffortJson(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
+        sendEffortJson(res, err?.status || 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
       });
   }
   sendEffortJson(res, 405, { ok: false, error: "method not allowed" });
@@ -263,6 +300,10 @@ function inferQuotaFamilyFromModel(modelId) {
 }
 
 async function handleQuotaHttpRequest(req, res, cfg, opts = {}) {
+  if (!isAllowedOrigin(req)) {
+    sendEffortJson(res, 403, { ok: false, error: "forbidden cross-origin request" });
+    return;
+  }
   const method = String(req?.method || "GET").toUpperCase();
   if (method !== "GET") {
     sendEffortJson(res, 405, { ok: false, error: "method not allowed" });
