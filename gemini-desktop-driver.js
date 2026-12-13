@@ -960,22 +960,33 @@ export async function* runGeminiDesktop({
   const fail = (reason, extra = {}) => ({ kind: "result", ok: false, reason, fallbackToWeb: true, ...extra });
 
   const readState = async () => {
-    const raw = await cua(
-      "get_window_state",
-      {
-        pid: win.pid,
-        window_id: win.windowId,
-        tree_format: "elements",
-        max_elements: 4000,
-        timeout_ms: 8000,
-        include_screenshot: false
-      },
-      { timeoutMs: 40_000 }
-    );
-    if (raw?.status === "refused" || raw?.refusal) {
-      throw new Error(`读取 Gemini.app 窗口被拒：${raw?.refusal?.message || raw?.refusal?.code || "未知原因"}`);
+    let lastErr = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        const raw = await cua(
+          "get_window_state",
+          {
+            pid: win.pid,
+            window_id: win.windowId,
+            tree_format: "elements",
+            max_elements: 4000,
+            timeout_ms: 8000,
+            include_screenshot: false
+          },
+          { timeoutMs: 40_000 }
+        );
+        if (raw?.status === "refused" || raw?.refusal) {
+          throw new Error(`读取 Gemini.app 窗口被拒：${raw?.refusal?.message || raw?.refusal?.code || "未知原因"}`);
+        }
+        return normalizeWindowState(raw);
+      } catch (err) {
+        if (signal?.aborted && !cleaning) throw err;
+        lastErr = err;
+        if (attempt === 2) break;
+        await sleep(800, cleaning ? undefined : signal);
+      }
     }
-    return normalizeWindowState(raw);
+    throw lastErr || new Error("读取 Gemini.app 窗口状态失败");
   };
   // 点击：界面动画或多屏切换期间令牌可能被拒（element_outside_target_window / AXPress -25205 等），重读最新快照按「角色+标题（含模糊回退）」重新定位后重试
   const press = async (st, el) => {
@@ -1014,6 +1025,36 @@ export async function* runGeminiDesktop({
       throw new Error(`${finalMsg}（多屏/副屏挂起或窗口最小化时 macOS 后台 AXPress 可能被系统拒绝，将自动回退网页版）`);
     }
     throw lastErr || new Error("点击失败");
+  };
+  // 写入输入框：长会话多批投喂或视图滚屏重排期间，输入框令牌可能瞬时漂移被拒（element_outside_target_window 等），重读最新快照重新定位输入框后重试
+  const setInputValue = async (el, text) => {
+    let target = el;
+    let lastErr = null;
+    for (let attempt = 0; attempt < 4; attempt++) {
+      try {
+        if (!target?.element_token) {
+          const fresh0 = await readState();
+          target = findInputArea(fresh0.els);
+          if (!target?.element_token) throw new Error("发送前找不到输入框");
+        }
+        const res = await cua("set_value", { element_token: target.element_token, value: text }, { timeoutMs: 60_000 });
+        if (res?.effect === "refused" || res?.status === "refused" || res?.refusal) {
+          const codeOrMsg = res?.refusal?.message || res?.refusal?.code || res?.code || "未知原因";
+          throw new Error(`写入输入框被拒：${codeOrMsg}`);
+        }
+        return res;
+      } catch (err) {
+        if (signal?.aborted && !cleaning) throw err;
+        lastErr = err;
+        if (attempt === 3) break;
+        const errMsg = err instanceof Error ? err.message : String(err);
+        const isAxCannotComplete = /-25205|kAXErrorCannotComplete/i.test(errMsg);
+        await sleep(isAxCannotComplete ? 1100 : 900, signal);
+        const fresh = await readState();
+        target = findInputArea(fresh.els);
+      }
+    }
+    throw lastErr || new Error("写入输入框失败");
   };
   const settle = (ms = 900) => sleep(ms, signal);
 
@@ -1202,14 +1243,15 @@ export async function* runGeminiDesktop({
       const baselineHeadings = listChatHeadings(st.els).length;
       input = findInputArea(st.els);
       if (!input) {
+        await settle(900);
+        st = await readState();
+        input = findInputArea(st.els);
+      }
+      if (!input) {
         yield failAt("发送前找不到输入框");
         return;
       }
-      const setRes = await cua("set_value", { element_token: input.element_token, value: batchText }, { timeoutMs: 60_000 });
-      if (setRes?.status === "refused" || setRes?.refusal) {
-        yield failAt(`写入输入框被拒：${setRes?.refusal?.message || "未知原因"}`);
-        return;
-      }
+      await setInputValue(input, batchText);
       await settle(900);
       st = await readState();
       input = findInputArea(st.els);

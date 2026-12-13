@@ -2314,6 +2314,52 @@ test("runGeminiDesktop 点击偶发被拒（element_outside_target_window）时�
   assert.equal(app.model, "Carbon");
 });
 
+test("runGeminiDesktop 写入输入框偶发被拒（element_outside_target_window）时重读快照重新定位并重试成功", async () => {
+  const app = makeFakeGeminiApp({ initialModel: "Carbon", initialThinking: "中" });
+  let setValueAttempts = 0;
+  let stateCallsDuringRetry = 0;
+  const wrapped = async (tool, args, opts) => {
+    if (tool === "set_value") {
+      setValueAttempts += 1;
+      if (setValueAttempts === 1) {
+        throw new Error('cua-driver set_value 失败：{"code":"element_outside_target_window","effect":"refused"}');
+      }
+      if (setValueAttempts === 2) {
+        return { code: "element_outside_target_window", effect: "refused" };
+      }
+    }
+    if (tool === "get_window_state" && setValueAttempts > 0 && setValueAttempts < 3) {
+      stateCallsDuringRetry += 1;
+    }
+    return app.execCua(tool, args, opts);
+  };
+  const r = await collectDesktop(
+    runGeminiDesktop({ promptText: "第22批正式提问", model: "carbon", thinking: "medium", execCua: wrapped, platform: "darwin", ...fastDriverOpts })
+  );
+  assert.equal(r.result.ok, true);
+  assert.equal(setValueAttempts, 3);
+  assert.ok(stateCallsDuringRetry >= 2, "每次 set_value 被拒后都应重读最新窗口快照");
+});
+
+test("runGeminiDesktop 读取窗口状态偶发瞬时失败时自动重试恢复", async () => {
+  const app = makeFakeGeminiApp({ initialModel: "Neon", initialThinking: "低" });
+  let stateCalls = 0;
+  const wrapped = async (tool, args, opts) => {
+    if (tool === "get_window_state") {
+      stateCalls += 1;
+      if (stateCalls === 3) {
+        throw new Error("cua-driver get_window_state 瞬时超时");
+      }
+    }
+    return app.execCua(tool, args, opts);
+  };
+  const r = await collectDesktop(
+    runGeminiDesktop({ promptText: "你好", model: "neon", thinking: "low", execCua: wrapped, platform: "darwin", ...fastDriverOpts })
+  );
+  assert.equal(r.result.ok, true);
+  assert.ok(stateCalls >= 4);
+});
+
 test("runGeminiDesktop 输入框静默截断（前200字相同但总长度不足98%）时拒绝发送并建议回退", async () => {
   const longPrompt = "A".repeat(400) + "TAIL";
   const app = makeFakeGeminiApp();
