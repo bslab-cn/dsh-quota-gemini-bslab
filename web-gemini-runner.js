@@ -15,6 +15,8 @@ export {
   getWebGeminiRoleInfo,
   isValidGeminiAppUrl,
   wrapPromptWithRole,
+  softenLocalActionPhrasing,
+  rewritePromptForRefusalRetry,
   extractReviewVerdict,
   isGenericWebGeminiRefusal,
   sanitizeHistoryForWebGemini,

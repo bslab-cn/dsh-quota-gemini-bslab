@@ -55,6 +55,8 @@ import {
   buildReloadAndCheckRunCode,
   isValidGeminiAppUrl,
   isGenericWebGeminiRefusal,
+  softenLocalActionPhrasing,
+  rewritePromptForRefusalRetry,
   sanitizeHistoryForWebGemini,
   createWebGeminiSerialQueue,
   executeWebGeminiDirect
@@ -4157,4 +4159,37 @@ test("第7轮安全攻防：/md 严格限制 .md 与拦截软链/敏感文件、
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("v3.0 防拒答护栏同步：本地写盘动作词柔化改写与长篇礼貌型罐头拒答识别", () => {
+  // 1. 写入根目录 UPGRADE_PLAN.md 等动作指令应被确定性柔化，不再触发“我是文本 AI”能力边界拒答
+  const rawPrompt = "2. 先别改业务代码，把按依赖排好序的最终方案直接写入根目录 `UPGRADE_PLAN.md`，并帮我运行单元测试。";
+  const softened = softenLocalActionPhrasing(rawPrompt);
+  assert.doesNotMatch(softened, /直接写入根目录/);
+  assert.match(softened, /UPGRADE_PLAN\.md/);
+  assert.match(softened, /完整书面 Markdown 正文/);
+  assert.match(softened, /验收命令清单/);
+
+  const rewritten = rewritePromptForRefusalRetry(rawPrompt);
+  assert.match(rewritten, /^【书面技术评审委托书/);
+  assert.doesNotMatch(rewritten, /直接写入根目录/);
+  // 幂等：重复调用不叠两层头
+  assert.equal(rewritePromptForRefusalRetry(rewritten), rewritten);
+
+  // 2. 长篇礼貌型罐头拒答应被精准识别，但含代码块或技术文件路径的正常回答绝不误杀
+  const longPoliteRefusal =
+    "抱歉，我只是一个文本 AI，无法直接访问您的本地仓库或写入本地文件。不过我可以为您提供一些通用的代码审查建议：\n" +
+    "1. 保持代码整洁和模块化。\n" +
+    "2. 编写充足的单元测试以覆盖边界条件。\n" +
+    "3. 关注性能与安全最佳实践，定期开展代码评审。\n" +
+    "希望这些通用原则对您的项目有所帮助。";
+  assert.equal(isGenericWebGeminiRefusal(longPoliteRefusal), true);
+
+  const realTechnicalReview =
+    "抱歉，作为文本 AI 我不会直接修改您的本地仓库，但我已基于随附材料完成逐行审计：\n" +
+    "VERDICT: BLOCK\n" +
+    "- P0：`src/outsource/direct-engine.js` 第 1501 行重试窗口过短。\n" +
+    "```js\nconst refusalWindowSec = 900;\n```";
+  assert.equal(isGenericWebGeminiRefusal(realTechnicalReview), false);
+});
+
 

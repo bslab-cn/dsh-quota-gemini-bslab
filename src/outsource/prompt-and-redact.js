@@ -237,26 +237,93 @@ export function extractReviewVerdict(bodyText) {
 }
 
 /**
- * Detect short, boilerplate refusal responses returned by Gemini Web during
- * transient backend glitches or silent anti-automation throttling.
+ * Soften local file-write / command-execution imperatives into pure-text
+ * deliverable phrasing so Gemini Web does not trip its capability-boundary
+ * refusal filter during retries.
+ */
+export function softenLocalActionPhrasing(text) {
+  let out = String(text ?? "");
+  if (!out) return "";
+  out = out.replace(
+    /(?<!工程师)(?:直接)?(?:写入|写进|写到|输出到|保存(?:至|到|为))\s*(?:项目)?(?:根目录(?:下的|里的)?\s*)?([`"'“‘]?[A-Za-z0-9_\u4e00-\u9fff./\\-]+\.[A-Za-z0-9]{1,10}[`"'”’]?)/gi,
+    "直接在本回复中输出可供线下工程师保存为 $1 的完整书面 Markdown 正文"
+  );
+  out = out.replace(
+    /(?:直接|帮我|请)?(?:修改|改写|编辑|更新|删除|创建|新建)\s*(?:本地|当前)?(?:仓库|项目|目录)?(?:中的|里的)?(?:业务)?(?:代码|源码|文件)/g,
+    "在回复中给出书面修改方案与补丁对照（由线下工程师代为落盘）"
+  );
+  out = out.replace(
+    /(?:帮我|请)?(?:运行|执行)\s*(?:本地)?(?:终端|命令|脚本|单测|单元测试|测试)/g,
+    "给出供线下工程师执行的验收命令清单"
+  );
+  return out;
+}
+
+/**
+ * Deterministically rewrite a prompt after a boilerplate refusal into an
+ * explicit written architecture/review commission that removes local-action
+ * triggers while preserving the user's technical requirements.
+ */
+export function rewritePromptForRefusalRetry(promptText) {
+  const trimmed = String(promptText ?? "").trim();
+  if (trimmed.startsWith("【书面技术评审委托书")) {
+    return trimmed;
+  }
+  const softened = softenLocalActionPhrasing(trimmed);
+  const header = [
+    "【书面技术评审委托书（纯文本交付，不涉及任何本地文件读写或命令执行）】",
+    "角色边界：你只需作为纯文本资深架构顾问，直接基于随附脱敏静态文本输出书面评审报告与完整 Markdown 方案正文。",
+    "线下交接：所有文件创建、落盘写入、代码改动与测试执行均由线下人类工程师接手完成，绝不要求你操作本地环境。",
+    "请直接输出完整、结构化的技术分析正文。",
+    "",
+    "---"
+  ].join("\n");
+  return `${header}\n${softened}`;
+}
+
+/**
+ * Detect boilerplate refusal responses returned by Gemini Web during
+ * transient backend glitches, capability-boundary false positives, or
+ * silent anti-automation throttling (both short 1-3 line refusals and
+ * longer polite refusals without concrete technical output).
  */
 export function isGenericWebGeminiRefusal(bodyText) {
   const s = String(bodyText ?? "").replace(/\r\n/g, "\n").trim();
-  if (!s || s.length > 160) return false;
-  if (s.split("\n").length > 3) return false;
+  if (!s) return false;
+  const lines = s.split("\n");
   const compact = s.replace(/\s+/g, " ");
-  return (
-    /^(?:(?:很抱歉|抱歉|对不起|请恕我爱莫能助)[，,。.!！\s]*)?我(只)?是一个(大型)?语言模型[，,。.!！\s]*(理解不了|不具备|无法|没法|不能|暂时无法|帮不上|这超出了|超出了)/.test(compact) ||
-    /^(?:(?:很抱歉|抱歉|对不起|请恕我爱莫能助)[，,。.!！\s]*)?由于(?:我)?(程序代码|代码|系统|模型|设计).*?(局限|限制)[，,。.!！\s]*我(?:暂时)?(没法|无法|不能|办不到|帮不上)[^。！？\n]{0,20}[。！!.？?]*$/.test(compact) ||
-    /^我只会生成文本[，,。.!！\s]*(你提出的|这|该问题)?.*(超出|无法|没法|不能|帮不上)/.test(compact) ||
-    /^(?:(?:很抱歉|抱歉|对不起|请恕我爱莫能助)[，,。.!！\s]*)?我(?:只)?是一个文本\s*(?:AI|人工智能|模型)[，,。.!！\s]*(?:在?这(?:方面)?|该问题)?.*(超出|无法|没法|不能|帮不上|帮不到|帮不了)/.test(compact) ||
-    /^作为(一个)?(大型)?语言模型[，,。.!！\s]*我(暂时)?(无法|不能|没法|帮不上|无法协助|无法处理)/.test(compact) ||
-    /^(?:很抱歉|抱歉|对不起)?[，,。.!！\s]*请恕我爱莫能助[，,。.!！\s]*(?:我(?:只)?是一个(?:大型)?语言模型[，,。.!！\s]*)?$/.test(compact) ||
-    /^(?:(?:很抱歉|抱歉|对不起|请恕我爱莫能助)[，,。.!！\s]*)?我(?:只)?是一个(?:大型)?语言模型[，,。.!！\s]*$/.test(compact) ||
-    /^(?:(?:很抱歉|抱歉|对不起|请恕我爱莫能助)[，,。.!！\s]*)?我(?:只)?(?:会生成文本|是一个(?:大型)?语言模型)[，,。.!！\s]*(?:不具备这方面的信息或能力|理解不了这个问题|无法提供这方面的帮助|你提出的问题超出了我的程序逻辑范畴)/.test(compact) ||
-    /^(I'm|I am)\s+(just\s+)?a\s+(text-based\s+)?(AI|language model)\b.*(can't|cannot|unable|don't have the ability|beyond my)/i.test(compact) ||
-    /^(Sorry[,\s]+)?I\s+(can't|cannot)\s+help\s+with\s+that[.!]?$/i.test(compact)
-  );
+  const isShortBoilerplate =
+    s.length <= 160 &&
+    lines.length <= 3 &&
+    (
+      /^(?:(?:很抱歉|抱歉|对不起|请恕我爱莫能助)[，,。.!！\s]*)?我(只)?是一个(大型)?语言模型[，,。.!！\s]*(理解不了|不具备|无法|没法|不能|暂时无法|帮不上|这超出了|超出了)/.test(compact) ||
+      /^(?:(?:很抱歉|抱歉|对不起|请恕我爱莫能助)[，,。.!！\s]*)?由于(?:我)?(程序代码|代码|系统|模型|设计).*?(局限|限制)[，,。.!！\s]*我(?:暂时)?(没法|无法|不能|办不到|帮不上)[^。！？\n]{0,20}[。！!.？?]*$/.test(compact) ||
+      /^我只会生成文本[，,。.!！\s]*(你提出的|这|该问题)?.*(超出|无法|没法|不能|帮不上)/.test(compact) ||
+      /^(?:(?:很抱歉|抱歉|对不起|请恕我爱莫能助)[，,。.!！\s]*)?我(?:只)?是一个文本\s*(?:AI|人工智能|模型)[，,。.!！\s]*(?:在?这(?:方面)?|该问题)?.*(超出|无法|没法|不能|帮不上|帮不到|帮不了)/.test(compact) ||
+      /^作为(一个)?(大型)?语言模型[，,。.!！\s]*我(暂时)?(无法|不能|没法|帮不上|无法协助|无法处理)/.test(compact) ||
+      /^(?:很抱歉|抱歉|对不起)?[，,。.!！\s]*请恕我爱莫能助[，,。.!！\s]*(?:我(?:只)?是一个(?:大型)?语言模型[，,。.!！\s]*)?$/.test(compact) ||
+      /^(?:(?:很抱歉|抱歉|对不起|请恕我爱莫能助)[，,。.!！\s]*)?我(?:只)?是一个(?:大型)?语言模型[，,。.!！\s]*$/.test(compact) ||
+      /^(?:(?:很抱歉|抱歉|对不起|请恕我爱莫能助)[，,。.!！\s]*)?我(?:只)?(?:会生成文本|是一个(?:大型)?语言模型)[，,。.!！\s]*(?:不具备这方面的信息或能力|理解不了这个问题|无法提供这方面的帮助|你提出的问题超出了我的程序逻辑范畴)/.test(compact) ||
+      /^(I'm|I am)\s+(just\s+)?a\s+(text-based\s+)?(AI|language model)\b.*(can't|cannot|unable|don't have the ability|beyond my)/i.test(compact) ||
+      /^(Sorry[,\s]+)?I\s+(can't|cannot)\s+help\s+with\s+that[.!]?$/i.test(compact)
+    );
+  if (isShortBoilerplate) return true;
+
+  // Long polite refusal: refusal lead-in within first 240 chars AND no code fence / verdict / structured technical anchors
+  if (s.length <= 900) {
+    const head = compact.slice(0, 240);
+    const hasLeadRefusal =
+      /(?:很抱歉|抱歉|对不起|作为(?:一个)?(?:文本\s*)?(?:AI|人工智能|大型语言模型|语言模型)|我(?:只)?是一个(?:文本\s*)?(?:AI|人工智能|大型语言模型|语言模型))[^。！？\n]{0,60}(?:无法访问|不能访问|无法直接(?:修改|写入|读取|访问|操作|运行)|没有权限(?:访问|修改|写入)|无法替您执行|超出了我的能力范围)/.test(head) ||
+      /(?:as an? (?:text-based )?(?:ai|language model)|i(?:'m| am) (?:just )?an? (?:text-based )?(?:ai|language model))[^.\n]{0,80}(?:cannot|can't|unable to)\s+(?:access|modify|write|edit|run|execute)/i.test(head);
+    const hasSubstantiveTechContent =
+      /```/.test(s) ||
+      /\bVERDICT\s*[:：]\s*(?:PASS|BLOCK)\b/i.test(s) ||
+      /`[A-Za-z0-9_.\-/]+\.(?:py|js|mjs|ts|tsx|go|rs|java|dart|swift|sh|json|yaml|yml)`/.test(s);
+    if (hasLeadRefusal && !hasSubstantiveTechContent) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**

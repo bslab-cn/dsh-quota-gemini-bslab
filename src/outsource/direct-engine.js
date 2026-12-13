@@ -29,6 +29,7 @@ import {
   getWebGeminiRoleInfo,
   isValidGeminiAppUrl,
   wrapPromptWithRole,
+  rewritePromptForRefusalRetry,
   extractReviewVerdict,
   isGenericWebGeminiRefusal,
   sanitizeHistoryForWebGemini,
@@ -1123,9 +1124,11 @@ export async function* executeWebGeminiDirect({
       const attemptKeepHistory = isRetry ? Boolean(state?.keepHistory) : effectiveKeepHistory;
       const attemptWebSearch = isRetry ? false : effectiveWebSearch;
       const attemptPrompt = isRetry
-        ? (finalPrompt.startsWith(FREE_CHAT_ADVISOR_GUARDRAIL)
-            ? finalPrompt
-            : `${FREE_CHAT_ADVISOR_GUARDRAIL}\n${finalPrompt}`)
+        ? rewritePromptForRefusalRetry(
+            finalPrompt.startsWith(FREE_CHAT_ADVISOR_GUARDRAIL)
+              ? finalPrompt
+              : `${FREE_CHAT_ADVISOR_GUARDRAIL}\n${finalPrompt}`
+          )
         : finalPrompt;
 
       finalWebSearch = attemptWebSearch;
@@ -1498,7 +1501,8 @@ export async function* executeWebGeminiDirect({
       }
 
       const attemptElapsedSec = Math.max(1, Math.round((Date.now() - attemptStartedAt) / 1000));
-      const refusalWindowSec = 300;
+      const isLongThinkingTier = requestedModel === "carbon" || String(state?.thinking || "").toLowerCase() === "high";
+      const refusalWindowSec = isLongThinkingTier ? 900 : 450;
       if (attempt < retryBudget && attemptElapsedSec <= refusalWindowSec && isGenericWebGeminiRefusal(finalBody)) {
         if (!attemptContinueUrl && pageId != null) {
           try {
