@@ -195,9 +195,14 @@ export function cleanDesktopBody(text) {
     .trim();
 }
 
+// 桌面端回复底部/顶部常见动作按钮文案（新版 Gemini.app 会把整条 Markdown 回复正文放在 AXButton.label 里，提取时必须排除这些短操作按钮）
+const DESKTOP_ACTION_BTN_RE =
+  /^(?:Good response|Bad response|Regenerate|Copy response|More actions|Share|Export|Listen|Show thinking|Hide thinking|显示思路|隐藏思路|展开思路|收起思路|赞|踩|重新生成|复制|复制回答|更多|更多操作|分享|收听|发起新对话|打开迷你对话|提交|停止回答|停止生成)$/i;
+
 /**
  * 提取“本轮最新助手回复”：最后一条用户标题之后的静态文本 / 分组 / 文本区，
- * 以 frame.y 排序，剔除免责声明、思考摘要按钮与代码块语言标签芯片，
+ * 以及新版 Gemini.app 的回复内容 AXButton（其 label 包含完整 Markdown 原文），
+ * 以 frame.y 排序，剔除免责声明、操作按钮、思考摘要按钮与代码块语言标签芯片，
  * 并去除被更完整（含 Markdown）条目覆盖的纯文本/表格/含内嵌占位符（\uFFFC）重复片段。
  */
 export function extractLatestAssistantReply(state) {
@@ -208,13 +213,30 @@ export function extractLatestAssistantReply(state) {
   const lastIdx = els.indexOf(last);
   const baseY = Number(last.frame?.y ?? -Infinity);
   const pieces = [];
-  els.forEach((e, i) => {
-    if (i <= lastIdx) return;
-    if (!["AXStaticText", "AXTextArea", "AXGroup"].includes(e.role)) return;
-    const raw = String(e.value ?? e.label ?? "");
-    const t = norm(raw);
-    if (t.trim()) pieces.push({ y: Number(e.frame?.y ?? 0), text: t, raw, role: e.role, order: i });
-  });
+  for (let i = lastIdx + 1; i < els.length; i++) {
+    const e = els[i];
+    if (e.role === "AXToolbar" || e.role === "AXMenuBar" || e.role === "AXMenuBarItem") break;
+    if (["AXStaticText", "AXTextArea", "AXGroup"].includes(e.role)) {
+      const raw = String(e.value ?? e.label ?? "");
+      const t = norm(raw);
+      if (t.trim()) pieces.push({ y: Number(e.frame?.y ?? 0), text: t, raw, role: e.role, order: i });
+      continue;
+    }
+    if (e.role === "AXButton") {
+      const lbl = norm(e.label ?? "");
+      const val = norm(e.value ?? "");
+      const trimmedLbl = lbl.trim();
+      const trimmedVal = val.trim();
+      if (!trimmedLbl && !trimmedVal) continue;
+      if (DESKTOP_ACTION_BTN_RE.test(trimmedLbl || trimmedVal)) continue;
+      // 新版 Gemini.app 回复容器特征：同时具备 value 或包含换行/长文本 Markdown（优先取完整 Markdown 的 label）
+      const isReplyCard = Boolean(trimmedVal) || trimmedLbl.includes("\n") || trimmedLbl.length >= 24;
+      if (!isReplyCard) continue;
+      const raw = trimmedLbl.length >= trimmedVal.length ? String(e.label ?? "") : String(e.value ?? "");
+      const t = norm(raw);
+      if (t.trim()) pieces.push({ y: Number(e.frame?.y ?? 0), text: t, raw, role: e.role, order: i });
+    }
+  }
   for (const o of obs) {
     if (!["AXStaticText", "AXTextArea", "AXGroup"].includes(o.role)) continue;
     if (Number(o.frame?.y ?? 0) < baseY) continue;

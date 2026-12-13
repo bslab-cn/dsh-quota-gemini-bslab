@@ -4209,5 +4209,26 @@ test("网页端实时思考过程自动展开与增量同步脚本契约校验",
   assert.match(code, /显示思路|Show thinking/);
 });
 
+test("新版 Gemini.app 回复正文位于 AXButton.label 时可无损提取完整 Markdown 且排除动作按钮", async () => {
+  const { extractLatestAssistantReply } = await import("./gemini-desktop-driver.js");
+  const fullMd = "## 第一部分：《精简汇总》\n\n1. **【P0-1】核心升级**：提升可用性。\n```bash\nnpm test\n```";
+  const state = {
+    els: [
+      { role: "AXTextArea", label: "问问 Gemini", value: "", frame: { y: 900 } },
+      { role: "AXHeading", label: "用户提问第 11/11 批", value: "", frame: { y: 238 } },
+      { role: "AXButton", label: fullMd, value: "第一部分：《精简汇总》\n1. 核心升级", frame: { y: 768 } },
+      { role: "AXButton", label: "Good response", value: "", frame: { y: 2310 } },
+      { role: "AXButton", label: "Copy response", value: "", frame: { y: 2310 } },
+      { role: "AXToolbar", label: "", value: "", frame: { y: 166 } },
+      { role: "AXButton", label: "发起新对话", value: "", frame: { y: 172 } }
+    ],
+    obs: []
+  };
+  const extracted = extractLatestAssistantReply(state);
+  assert.equal(extracted, fullMd);
+  assert.doesNotMatch(extracted, /Good response|Copy response|发起新对话/);
+});
+
+
 
 
