@@ -489,3 +489,91 @@ test("dual-display auto-sleep triggers only when DSH Go active + >=2 displays aw
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("live session tracker persists checkpoints for any restart (Cmd+Q/crash) and retries until agent ready", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-live-resume-"));
+  const queuePath = path.join(tmpDir, "resume.json");
+  const cfgPath = path.join(tmpDir, "auto-resume.json");
+
+  let handler1 = null;
+  const ctx1 = {
+    on(ev, fn) {
+      if (ev === "session/event") handler1 = fn;
+      return () => { handler1 = null; };
+    }
+  };
+
+  const boot1 = createHostOpsController({
+    ctx: ctx1,
+    resumeQueuePath: queuePath,
+    autoResumeConfigPath: cfgPath,
+    resumeBootDelayMs: -1,
+    displaySleepPollMs: 0
+  });
+
+  // Session A starts and completes naturally -> removed from live tracker
+  handler1({ header: { id: "sess-done", title: "已完工", cwd: "/tmp/a" } }, { type: "turn/start" });
+  handler1({ header: { id: "sess-done" } }, { type: "turn/end" });
+  assert.equal(fs.existsSync(queuePath), false, "all completed -> no stale checkpoint left");
+
+  // Session B is mid-work, Session C is waiting for approval when app abruptly exits (e.g. Cmd+Q / crash)
+  handler1({ header: { id: "sess-work", title: "改代码", cwd: "/tmp/work" } }, { type: "turn/start" });
+  handler1({ header: { id: "sess-approve", title: "等批准", cwd: "/tmp/appr" } }, { type: "turn/start" });
+  handler1({ header: { id: "sess-approve" } }, { type: "approval/asked" });
+  assert.equal(fs.existsSync(queuePath), true);
+  assert.equal(boot1.getAutoResumeStatus().trackedActiveCount, 2);
+  boot1.dispose();
+
+  // Boot 2 starts: first attempt sees sess-work ready, sess-approve not yet ready; second retry resumes sess-approve
+  const received = new Map();
+  let approveReady = false;
+  const ctx2 = {
+    on() { return () => {}; },
+    sessionController: {
+      async resolveAgent(sid) {
+        if (sid === "sess-approve" && !approveReady) return null;
+        return {
+          status: "idle",
+          async followup(msg) {
+            received.set(sid, msg);
+          }
+        };
+      }
+    }
+  };
+
+  const boot2 = createHostOpsController({
+    ctx: ctx2,
+    resumeQueuePath: queuePath,
+    autoResumeConfigPath: cfgPath,
+    resumeBootDelayMs: 5000,
+    resumeRetryDelaysMs: [500],
+    displaySleepPollMs: 0
+  });
+
+  try {
+    // Checkpoint was claimed immediately at boot so new boot won't clobber it
+    assert.equal(fs.existsSync(queuePath), false);
+
+    // First run resumes sess-work and schedules retry for sess-approve
+    const r1 = await boot2.runPendingAutoResume();
+    assert.equal(r1.resumedCount, 1);
+    assert.equal(received.has("sess-work"), true);
+    assert.equal(received.has("sess-approve"), false);
+    assert.match(received.get("sess-work").content[0].text, /安全无缝接续/);
+
+    // Now sess-approve becomes ready and retry resumes it with approval-safe prompt
+    approveReady = true;
+    const r2 = await boot2.runPendingAutoResume();
+    assert.equal(r2.resumedCount, 2);
+    assert.equal(received.has("sess-approve"), true);
+    assert.match(received.get("sess-approve").content[0].text, /等待用户确认\/批准/);
+
+    // Toggle off persists and reports disabled
+    const offRes = boot2.setAutoResumeEnabled(false);
+    assert.equal(offRes.autoResume.enabled, false);
+  } finally {
+    boot2.dispose();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

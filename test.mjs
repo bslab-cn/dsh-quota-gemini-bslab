@@ -3238,9 +3238,10 @@ test("readAgyPoolQuotaSummary 的 refreshKey 在 1 分钟倒计时推移时保�
   }
 });
 
-test("apply() 不再越界注册 /title 或抢跑 auto-title 监听（彻底交还 dsh-finder-reveal 统一省流管理）", () => {
+test("apply() 不再越界注册 /title 或抢跑 auto-title（仅允许 hostOps 实时断点追踪 session/event）", () => {
   const registered = [];
-  const subscribedEvents = [];
+  let titleMutated = false;
+  const sessionEventHandlers = [];
   const llm = {
     listProviders: () => ["antigravity"],
     listModels: async () => [],
@@ -3255,15 +3256,23 @@ test("apply() 不再越界注册 /title 或抢跑 auto-title 监听（彻底交�
       },
       list: () => []
     },
-    on: (ev) => {
-      subscribedEvents.push(ev);
+    on: (ev, fn) => {
+      if (ev === "session/event" && typeof fn === "function") sessionEventHandlers.push(fn);
       return () => {};
     },
     effect: () => {}
   };
   apply(ctx, { enabled: true, showQuotaInGroupName: false });
   assert.equal(registered.includes("title"), false, "不应越界注册 /title");
-  assert.equal(subscribedEvents.includes("session/event"), false, "不应越界监听 session/event 抢跑 auto-title");
+  // 触发 session/event 时仅做 hostOps 断点追踪，绝不改写会话标题
+  const fakeSession = {
+    header: { id: "s-title-guard", title: "原标题" },
+    setTitle: () => { titleMutated = true; }
+  };
+  for (const fn of sessionEventHandlers) {
+    fn(fakeSession, { type: "turn/end" });
+  }
+  assert.equal(titleMutated, false, "绝不应越界触发 auto-title 改名");
 });
 
 test("computeSafeStreamDelta 与 computeFinalStreamTail 绝不劈断未闭合代码块与表格，且无缝去重收尾", async () => {

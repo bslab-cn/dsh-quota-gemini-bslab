@@ -413,12 +413,29 @@ function formatDisplaySleepSummary(ds, locale) {
   return modeStr;
 }
 
-function buildInitialHostOpsData(locale, displaySleep = null) {
+function formatAutoResumeSummary(ar, locale) {
+  if (!ar || typeof ar !== "object") {
+    return t(locale, "自动续跑已开", "Auto-resume ON");
+  }
+  if (!ar.enabled) {
+    return t(locale, "自动续跑已关", "Auto-resume OFF");
+  }
+  const tracked = Number(ar.trackedActiveCount || 0);
+  const resumed = Number(ar.lastResumeReport?.resumedCount || 0);
+  if (resumed > 0) {
+    return t(locale, `已开 · 上次接回 ${resumed} 个`, `ON · Resumed ${resumed}`);
+  }
+  return tracked > 0
+    ? t(locale, `已开 · 追踪在途 ${tracked} 个`, `ON · Tracking ${tracked}`)
+    : t(locale, "已开 · 实时守护中", "ON · Watching");
+}
+
+function buildInitialHostOpsData(locale, displaySleep = null, autoResume = null) {
   return {
     calloutText: t(
       locale,
-      "点「刷新状态」检查电脑端版本、双屏状态与运行中任务，也可一键息屏、刷新界面或重启电脑端。",
-      "Tap Refresh Status to inspect host updates, dual-display sleep, and active tasks.",
+      "点「刷新状态」检查电脑端版本、双屏息屏、重启续跑与运行中任务。",
+      "Tap Refresh Status to inspect host updates, dual-display sleep, auto-resume, and active tasks.",
     ),
     calloutTone: "info",
     hostName: os.hostname(),
@@ -426,6 +443,7 @@ function buildInitialHostOpsData(locale, displaySleep = null) {
     activeTasks: "—",
     restartStatus: t(locale, "无排队重启", "No pending restart"),
     displaySleepStatus: truncateText(formatDisplaySleepSummary(displaySleep, locale), 64),
+    autoResumeStatus: truncateText(formatAutoResumeSummary(autoResume, locale), 64),
   };
 }
 
@@ -486,6 +504,7 @@ function buildLiveHostOpsData(status, locale) {
     activeTasks: String(activeCount),
     restartStatus: truncateText(restartStatus, 64),
     displaySleepStatus: truncateText(formatDisplaySleepSummary(status?.displaySleep, locale), 64),
+    autoResumeStatus: truncateText(formatAutoResumeSummary(status?.autoResume, locale), 64),
   };
 }
 
@@ -506,6 +525,7 @@ function buildHostOpsPanelView(locale) {
           { label: t(locale, "桌面端版本", "Version"), value: { $: "data.currentVersion" } },
           { label: t(locale, "运行中任务", "Active Tasks"), value: { $: "data.activeTasks" } },
           { label: t(locale, "双屏息屏", "Display Sleep"), value: { $: "data.displaySleepStatus" } },
+          { label: t(locale, "重启续跑", "Auto Resume"), value: { $: "data.autoResumeStatus" } },
           { label: t(locale, "重启状态", "Restart"), value: { $: "data.restartStatus" } },
         ],
       },
@@ -515,6 +535,7 @@ function buildHostOpsPanelView(locale) {
           { label: t(locale, "刷新状态", "Refresh Status"), icon: "refresh", style: "primary", action: "host-refresh" },
           { label: t(locale, "立即息屏", "Sleep Display"), icon: "moon", style: "plain", action: "host-sleep-display" },
           { label: t(locale, "开关自动息屏", "Toggle Auto Sleep"), icon: "bolt", style: "plain", action: "host-toggle-auto-sleep" },
+          { label: t(locale, "开关重启续跑", "Toggle Auto Resume"), icon: "refresh", style: "plain", action: "host-toggle-auto-resume" },
           { label: t(locale, "零打断刷界面", "Reload UI"), icon: "refresh", style: "plain", action: "host-reload" },
           { label: t(locale, "任务完后重启", "Restart on Idle"), icon: "clock", style: "plain", action: "host-restart-wait" },
           { label: t(locale, "立刻重启", "Restart Now"), icon: "bolt", style: "plain", action: "host-restart-now" },
@@ -925,7 +946,7 @@ export function registerGoEffortDshGoNative(
           const caps = normalizeCaps(rawCaps);
           hostOps?.markDshGoSession?.(true, "host-ops-panel");
           try {
-            emit(buildInitialHostOpsData(caps.locale, hostOps?.getDisplaySleepStatus?.()));
+            emit(buildInitialHostOpsData(caps.locale, hostOps?.getDisplaySleepStatus?.(), hostOps?.getAutoResumeStatus?.()));
           } catch (err) {
             writeLog?.("dshGo native host-ops emit error", String(err?.message || err));
           }
@@ -1070,6 +1091,35 @@ export function registerGoEffortDshGoNative(
                     nextEnabled
                       ? t(event.locale, "已开启双屏自动息屏(3分钟)", "Auto display sleep ON")
                       : t(event.locale, "已关闭双屏自动息屏", "Auto display sleep OFF"),
+                  ),
+                };
+              },
+            }),
+          ),
+          "host-toggle-auto-resume": safeSyncAction((_scope, event) =>
+            guard.runGuardedSync({
+              actionKey: "host-toggle-auto-resume",
+              requestId: event.requestId,
+              cooldownMs: 800,
+              cooldownMessage: t(event.locale, "刚刚切换过重启续跑，请稍候", "Toggled just now"),
+              fn: () => {
+                if (!hostOps || typeof hostOps.setAutoResumeEnabled !== "function") {
+                  return { toast: clampToast(t(event.locale, "重启续跑控制器未就绪", "Auto-resume unavailable")) };
+                }
+                const cur = hostOps.getAutoResumeStatus?.();
+                const nextEnabled = !(cur?.enabled !== false);
+                const res = hostOps.setAutoResumeEnabled(nextEnabled);
+                writeLog?.("dshGo native host-toggle-auto-resume", { enabled: nextEnabled });
+                return {
+                  patch: {
+                    autoResumeStatus: truncateText(formatAutoResumeSummary(res?.autoResume, event.locale), 64),
+                    calloutTone: "info",
+                    calloutText: truncateText(res?.message || "", 200),
+                  },
+                  toast: clampToast(
+                    nextEnabled
+                      ? t(event.locale, "已开启重启自动续跑", "Auto-resume ON")
+                      : t(event.locale, "已关闭重启自动续跑", "Auto-resume OFF"),
                   ),
                 };
               },

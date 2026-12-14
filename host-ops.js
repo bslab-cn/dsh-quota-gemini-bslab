@@ -8,6 +8,7 @@ import { getDefaultWebGeminiQueueStatus } from "./web-gemini-runner.js";
 export const HOST_OPS_API_PATH = "/api/dsh-go-effort/host-ops";
 export const HOST_RELOAD_STREAM_PATH = "/api/dsh-go-effort/host-reload-stream";
 export const DEFAULT_RESUME_QUEUE_PATH = path.join(os.homedir(), ".dsh", "cache", "host-ops-resume.json");
+export const DEFAULT_AUTO_RESUME_CONFIG_PATH = path.join(os.homedir(), ".dsh", "cache", "host-ops-auto-resume.json");
 export const DEFAULT_DISPLAY_SLEEP_CONFIG_PATH = path.join(os.homedir(), ".dsh", "cache", "host-ops-display-sleep.json");
 
 const DEFAULT_APP_PATH = "/Applications/DeepSeek Harness.app";
@@ -19,8 +20,9 @@ const DEFAULT_UPDATE_CACHE_TTL_MS = 5 * 60_000;
 const DEFAULT_DRAIN_POLL_MS = 3_000;
 const DEFAULT_DRAIN_QUIET_MS = 3_000;
 const DEFAULT_DRAIN_MAX_WAIT_MS = 30 * 60_000;
-const DEFAULT_RESUME_TTL_MS = 10 * 60_000;
+const DEFAULT_RESUME_TTL_MS = 30 * 60_000;
 const DEFAULT_RESUME_BOOT_DELAY_MS = 6_000;
+const DEFAULT_RESUME_RETRY_DELAYS_MS = [6_000, 12_000];
 const DEFAULT_DISPLAY_SLEEP_IDLE_SEC = 180;
 const DEFAULT_DISPLAY_SLEEP_MIN_DISPLAYS = 2;
 const DEFAULT_DISPLAY_SLEEP_POLL_MS = 15_000;
@@ -325,8 +327,18 @@ export function countActiveSessions(ctx, excludeSessionId = null, { includeWebGe
 }
 
 function buildAutoResumePrompt(item) {
+  if (item?.waitingApproval) {
+    const parts = [
+      "[电脑端 DSH 重启自动续跑] 刚才电脑端 DSH 发生了重启，重启前本会话正停在等待用户确认/批准的步骤。",
+      "请直接向用户简明说明重启前待确认的事项与当前工作区现状，并重新请示用户确认，绝不擅自跳过确认执行高危或不可逆操作。"
+    ];
+    if (item?.cwd) {
+      parts.push(`（原会话工作目录：${item.cwd}）`);
+    }
+    return parts.join("\n");
+  }
   const parts = [
-    "[电脑端 DSH 重启自动续跑] 刚才电脑端 DSH 执行了重启，本会话上一轮任务在重启时被中断。",
+    "[电脑端 DSH 重启自动续跑] 刚才电脑端 DSH 发生了重启，本会话上一轮任务在重启时被中断。",
     "请按以下要求安全无缝接续：",
     "1. 先只读核对当前工作区已有文件改动、测试或落盘进度，跳过已完成且已生效的步骤，绝不重复执行已完成的写入或外部操作；",
     "2. 接着完成原任务尚未完成的剩余步骤，并在完成后验证汇报；",
@@ -336,6 +348,33 @@ function buildAutoResumePrompt(item) {
     parts.push(`（原会话工作目录：${item.cwd}）`);
   }
   return parts.join("\n");
+}
+
+export function loadAutoResumeConfig(filePath = DEFAULT_AUTO_RESUME_CONFIG_PATH) {
+  const defaults = { enabled: true };
+  if (!filePath) return defaults;
+  try {
+    if (!fs.existsSync(filePath)) return defaults;
+    const raw = JSON.parse(fs.readFileSync(filePath, "utf8"));
+    return { enabled: raw?.enabled !== false };
+  } catch {
+    return defaults;
+  }
+}
+
+export function saveAutoResumeConfig(filePath = DEFAULT_AUTO_RESUME_CONFIG_PATH, cfg = {}) {
+  if (!filePath) return false;
+  try {
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    const payload = {
+      enabled: cfg.enabled !== false,
+      updatedAt: new Date().toISOString()
+    };
+    fs.writeFileSync(filePath, JSON.stringify(payload, null, 2) + "\n", "utf8");
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function buildResumeUserMessage(text, summary) {
@@ -691,6 +730,7 @@ export function createHostOpsController({
   appPath = DEFAULT_APP_PATH,
   cacheDir = null,
   resumeQueuePath = DEFAULT_RESUME_QUEUE_PATH,
+  autoResumeConfigPath = DEFAULT_AUTO_RESUME_CONFIG_PATH,
   displaySleepConfigPath = DEFAULT_DISPLAY_SLEEP_CONFIG_PATH,
   spawnImpl = spawn,
   fetchImpl = globalThis.fetch,
@@ -699,6 +739,7 @@ export function createHostOpsController({
   drainQuietMs = DEFAULT_DRAIN_QUIET_MS,
   drainMaxWaitMs = DEFAULT_DRAIN_MAX_WAIT_MS,
   resumeBootDelayMs = DEFAULT_RESUME_BOOT_DELAY_MS,
+  resumeRetryDelaysMs = DEFAULT_RESUME_RETRY_DELAYS_MS,
   resumeTtlMs = DEFAULT_RESUME_TTL_MS,
   includeWebGeminiQueue = true,
   displaySleepPollMs = DEFAULT_DISPLAY_SLEEP_POLL_MS,
@@ -720,6 +761,11 @@ export function createHostOpsController({
   let pendingRestart = null; // { requestedAt, excludeSessionId, maxWaitMs, quietSinceMs, timer, offEvent, lastActive }
   let lastResumeReport = null;
   let resumeBootTimer = null;
+  let autoResumeCfg = loadAutoResumeConfig(autoResumeConfigPath);
+  const liveActiveSessions = new Map(); // sessionId -> { sessionId, title, cwd, startedAt, waitingApproval }
+  let pendingBootResumePayload = null;
+  let bootResumeAttempt = 0;
+  let offLiveSessionTracker = null;
   let disposed = false;
 
   // Dual-display auto-sleep state when using DSH Go away from desk
@@ -777,24 +823,45 @@ export function createHostOpsController({
     const activeSessions = countActiveSessions(ctx, excludeSessionId, { includeWebGeminiQueue });
     let savedResumeCount = 0;
 
-    if (!dryRun && autoResume && activeSessions.items.length > 0 && resumeQueuePath) {
-      const checkpoint = {
-        version: 1,
-        prevBootId: bootId,
-        createdAt: now,
-        expiresAt: now + resumeTtlMs,
-        sessions: activeSessions.items.map((item) => ({
+    if (!dryRun && autoResume && autoResumeCfg.enabled && resumeQueuePath) {
+      const mergedMap = new Map();
+      for (const item of liveActiveSessions.values()) {
+        if (excludeSessionId && item.sessionId === String(excludeSessionId).trim()) continue;
+        mergedMap.set(item.sessionId, {
           sessionId: item.sessionId,
           title: item.title || "",
-          cwd: item.cwd || ""
-        }))
-      };
-      if (saveRestartResumeCheckpoint(resumeQueuePath, checkpoint)) {
-        savedResumeCount = checkpoint.sessions.length;
-        writeLog("host-ops: saved auto-resume checkpoint before restart", {
-          count: savedResumeCount,
-          ids: checkpoint.sessions.map((s) => s.sessionId)
+          cwd: item.cwd || "",
+          waitingApproval: Boolean(item.waitingApproval)
         });
+      }
+      for (const item of activeSessions.items) {
+        if (!item?.sessionId || item.sessionId.startsWith("unknown")) continue;
+        if (!mergedMap.has(item.sessionId)) {
+          mergedMap.set(item.sessionId, {
+            sessionId: item.sessionId,
+            title: item.title || "",
+            cwd: item.cwd || "",
+            waitingApproval: false
+          });
+        }
+      }
+      const sessionsToSave = Array.from(mergedMap.values());
+      if (sessionsToSave.length > 0) {
+        const checkpoint = {
+          version: 2,
+          source: "explicit-restart",
+          prevBootId: bootId,
+          createdAt: now,
+          expiresAt: now + resumeTtlMs,
+          sessions: sessionsToSave
+        };
+        if (saveRestartResumeCheckpoint(resumeQueuePath, checkpoint)) {
+          savedResumeCount = checkpoint.sessions.length;
+          writeLog("host-ops: saved auto-resume checkpoint before restart", {
+            count: savedResumeCount,
+            ids: checkpoint.sessions.map((s) => s.sessionId)
+          });
+        }
       }
     }
 
@@ -939,22 +1006,193 @@ export function createHostOpsController({
     };
   }
 
-  async function runPendingAutoResume() {
-    if (disposed || !resumeQueuePath) return null;
-    const payload = consumeRestartResumeCheckpoint(resumeQueuePath, {
+  function persistLiveActiveSessions() {
+    if (!resumeQueuePath || disposed) return;
+    if (!autoResumeCfg.enabled || liveActiveSessions.size === 0) {
+      try {
+        if (fs.existsSync(resumeQueuePath)) {
+          const raw = JSON.parse(fs.readFileSync(resumeQueuePath, "utf8"));
+          if (!raw?.prevBootId || raw.prevBootId === bootId) {
+            fs.unlinkSync(resumeQueuePath);
+          }
+        }
+      } catch {}
+      return;
+    }
+    const now = nowFn();
+    const sessions = Array.from(liveActiveSessions.values()).map((item) => ({
+      sessionId: item.sessionId,
+      title: item.title || "",
+      cwd: item.cwd || "",
+      waitingApproval: Boolean(item.waitingApproval)
+    }));
+    saveRestartResumeCheckpoint(resumeQueuePath, {
+      version: 2,
+      source: "live-tracker",
+      prevBootId: bootId,
+      createdAt: now,
+      expiresAt: now + resumeTtlMs,
+      sessions
+    });
+  }
+
+  function handleLiveSessionEvent(sessionOrId, event) {
+    if (disposed || !event || typeof event !== "object") return;
+    const type = String(event.type || "").trim();
+    if (!type) return;
+    let sessionId = "";
+    let sessionObj = null;
+    if (typeof sessionOrId === "string" || typeof sessionOrId === "number") {
+      sessionId = String(sessionOrId).trim();
+    } else if (sessionOrId && typeof sessionOrId === "object") {
+      sessionObj = sessionOrId;
+      sessionId = String(sessionOrId.header?.id ?? sessionOrId.id ?? sessionOrId.sessionId ?? "").trim();
+    }
+    if (!sessionId || sessionId.startsWith("unknown")) return;
+
+    if (type === "turn/start" || type === "tool/call") {
+      const existing = liveActiveSessions.get(sessionId);
+      const meta = sessionObj
+        ? extractSessionMeta(sessionObj, sessionId)
+        : existing || { sessionId, title: "", cwd: "" };
+      const next = {
+        sessionId,
+        title: meta.title || existing?.title || "",
+        cwd: meta.cwd || existing?.cwd || "",
+        startedAt: existing?.startedAt || nowFn(),
+        waitingApproval: false
+      };
+      const changed =
+        !existing ||
+        existing.waitingApproval !== next.waitingApproval ||
+        existing.title !== next.title ||
+        existing.cwd !== next.cwd;
+      liveActiveSessions.set(sessionId, next);
+      if (changed) persistLiveActiveSessions();
+      return;
+    }
+
+    if (type === "approval/asked") {
+      const existing = liveActiveSessions.get(sessionId);
+      const meta = sessionObj
+        ? extractSessionMeta(sessionObj, sessionId)
+        : existing || { sessionId, title: "", cwd: "" };
+      liveActiveSessions.set(sessionId, {
+        sessionId,
+        title: meta.title || existing?.title || "",
+        cwd: meta.cwd || existing?.cwd || "",
+        startedAt: existing?.startedAt || nowFn(),
+        waitingApproval: true
+      });
+      persistLiveActiveSessions();
+      return;
+    }
+
+    if (type === "tool/result") {
+      const existing = liveActiveSessions.get(sessionId);
+      if (existing && existing.waitingApproval) {
+        existing.waitingApproval = false;
+        persistLiveActiveSessions();
+      }
+      return;
+    }
+
+    if (type === "turn/end" || type === "agent/error" || type === "session/deleted") {
+      if (liveActiveSessions.delete(sessionId)) {
+        persistLiveActiveSessions();
+      }
+    }
+  }
+
+  function getAutoResumeStatus() {
+    return {
+      enabled: Boolean(autoResumeCfg.enabled),
+      trackedActiveCount: liveActiveSessions.size,
+      trackedIds: Array.from(liveActiveSessions.keys()),
+      pendingRetryCount: pendingBootResumePayload?.sessions?.length || 0,
+      lastResumeReport
+    };
+  }
+
+  function setAutoResumeEnabled(enabled) {
+    const nextEnabled = Boolean(enabled);
+    autoResumeCfg = { enabled: nextEnabled };
+    saveAutoResumeConfig(autoResumeConfigPath, autoResumeCfg);
+    persistLiveActiveSessions();
+    writeLog("host-ops: auto-resume config updated", autoResumeCfg);
+    return {
+      ok: true,
+      action: "auto-resume",
+      autoResume: getAutoResumeStatus(),
+      message: nextEnabled
+        ? "已开启「全场景重启自动续跑」（无论手动重启、更新重启还是异常退出，醒来后都会自动接回未完成的对话）。"
+        : "已关闭「重启自动续跑」，重启后不再自动向中断对话发送续跑指令。"
+    };
+  }
+
+  // 在挂载本代实时追踪之前，先认领上一代进程遗留的断点文件，防止启动瞬间被覆盖
+  if (resumeQueuePath && resumeBootDelayMs >= 0) {
+    const claimed = consumeRestartResumeCheckpoint(resumeQueuePath, {
       currentBootId: bootId,
       now: nowFn()
     });
-    if (!payload) return null;
+    if (claimed) {
+      pendingBootResumePayload = claimed;
+      writeLog("host-ops: claimed previous boot resume checkpoint", {
+        prevBootId: claimed.prevBootId || null,
+        source: claimed.source || "unknown",
+        count: claimed.sessions.length,
+        ids: claimed.sessions.map((s) => s.sessionId)
+      });
+    }
+  }
+
+  // 实时追踪本代所有在途会话（覆盖 Cmd+Q / 菜单重启 / 更新重启 / DSH Go 重启 / 闪退）
+  if (typeof ctx?.on === "function") {
+    try {
+      offLiveSessionTracker = ctx.on("session/event", (sessionOrId, event) => {
+        handleLiveSessionEvent(sessionOrId, event);
+      });
+    } catch {}
+  }
+
+  async function runPendingAutoResume() {
+    if (disposed || !resumeQueuePath) return null;
+    let payload = pendingBootResumePayload;
+    if (!payload) {
+      payload = consumeRestartResumeCheckpoint(resumeQueuePath, {
+        currentBootId: bootId,
+        now: nowFn()
+      });
+    }
+    if (!payload || !Array.isArray(payload.sessions) || payload.sessions.length === 0) {
+      pendingBootResumePayload = null;
+      return null;
+    }
+
+    if (!autoResumeCfg.enabled) {
+      pendingBootResumePayload = null;
+      lastResumeReport = {
+        at: new Date(nowFn()).toISOString(),
+        prevBootId: payload.prevBootId || null,
+        resumedCount: 0,
+        resumed: [],
+        skipped: payload.sessions.map((s) => ({ sessionId: s.sessionId, reason: "auto_resume_disabled" }))
+      };
+      writeLog("host-ops: post-restart auto-resume skipped because disabled", lastResumeReport);
+      return lastResumeReport;
+    }
 
     const resumed = [];
     const skipped = [];
+    const retryable = [];
     for (const item of payload.sessions) {
       if (disposed) break;
       try {
         const agent = await resolveSessionAgent(ctx, item.sessionId);
         if (!agent || typeof agent.followup !== "function") {
           skipped.push({ sessionId: item.sessionId, reason: "agent_unavailable" });
+          retryable.push(item);
           continue;
         }
         if (isBusyStatusString(agent.status) || agent.isRunning || agent.running) {
@@ -975,13 +1213,38 @@ export function createHostOpsController({
       }
     }
 
+    const prevResumed =
+      lastResumeReport && lastResumeReport.prevBootId === (payload.prevBootId || null)
+        ? lastResumeReport.resumed || []
+        : [];
+    const allResumed = [...prevResumed, ...resumed];
     lastResumeReport = {
       at: new Date(nowFn()).toISOString(),
       prevBootId: payload.prevBootId || null,
-      resumedCount: resumed.length,
-      resumed,
+      resumedCount: allResumed.length,
+      resumed: allResumed,
       skipped
     };
+
+    if (retryable.length > 0 && Array.isArray(resumeRetryDelaysMs) && bootResumeAttempt < resumeRetryDelaysMs.length && !disposed) {
+      const delayMs = Math.max(500, Number(resumeRetryDelaysMs[bootResumeAttempt]) || 6_000);
+      bootResumeAttempt += 1;
+      pendingBootResumePayload = { ...payload, sessions: retryable };
+      writeLog("host-ops: scheduling auto-resume retry for not-yet-ready sessions", {
+        attempt: bootResumeAttempt,
+        delayMs,
+        remainingIds: retryable.map((s) => s.sessionId)
+      });
+      if (resumeBootTimer) clearTimeout(resumeBootTimer);
+      resumeBootTimer = setTimeout(() => {
+        resumeBootTimer = null;
+        void runPendingAutoResume();
+      }, delayMs);
+      resumeBootTimer.unref?.();
+    } else {
+      pendingBootResumePayload = null;
+    }
+
     writeLog("host-ops: post-restart auto-resume finished", lastResumeReport);
     return lastResumeReport;
   }
@@ -1215,6 +1478,7 @@ export function createHostOpsController({
       pendingUpdate,
       activeSessions,
       pendingRestart: getPendingRestartSnapshot(now),
+      autoResume: getAutoResumeStatus(),
       lastResumeReport,
       connectedUiClients: reloadClients.size,
       displaySleep: getDisplaySleepStatus(now),
@@ -1360,6 +1624,12 @@ export function createHostOpsController({
           const result = setAutoDisplaySleep(nextEnabled, { idleThresholdSec: body?.idleThresholdSec });
           return sendJson(res, 200, result);
         }
+        if (action === "auto-resume" || action === "toggle-auto-resume") {
+          const nextEnabled =
+            typeof body?.enabled === "boolean" ? body.enabled : !autoResumeCfg.enabled;
+          const result = setAutoResumeEnabled(nextEnabled);
+          return sendJson(res, 200, result);
+        }
         if (action === "cancel-restart" || action === "cancel") {
           const result = cancelPendingRestart();
           return sendJson(res, 200, result);
@@ -1407,6 +1677,14 @@ export function createHostOpsController({
       const res = setAutoDisplaySleep(nextEnabled);
       return { kind: "success", text: res.message };
     }
+    if (sub === "auto-resume" || sub === "autoresume") {
+      const arg = parts[1] || "";
+      let nextEnabled = !autoResumeCfg.enabled;
+      if (arg === "on" || arg === "enable" || arg === "1" || arg === "true") nextEnabled = true;
+      else if (arg === "off" || arg === "disable" || arg === "0" || arg === "false") nextEnabled = false;
+      const res = setAutoResumeEnabled(nextEnabled);
+      return { kind: "success", text: res.message };
+    }
     if (sub === "cancel" || sub === "abort") {
       const res = cancelPendingRestart();
       return { kind: "success", text: res.message };
@@ -1451,6 +1729,11 @@ export function createHostOpsController({
         st.displaySleep?.displayCount !== null && st.displaySleep?.displayCount !== undefined
           ? ` · 当前 ${st.displaySleep.displayCount} 块屏（${st.displaySleep.anyAwake ? "亮屏" : "已息屏"}）`
           : ""
+      }`,
+      `- 重启自动续跑：${
+        st.autoResume?.enabled
+          ? `已开（实时追踪在途对话 ${st.autoResume.trackedActiveCount || 0} 个）`
+          : "已关"
       }`
     ];
     if (st.pendingRestart?.active) {
@@ -1459,10 +1742,10 @@ export function createHostOpsController({
       );
     }
     if (st.lastResumeReport?.resumedCount > 0) {
-      lines.push(`- 🔁 上次强重启自动续跑：已自动唤醒 ${st.lastResumeReport.resumedCount} 个会话`);
+      lines.push(`- 🔁 上次重启自动续跑：已自动唤醒 ${st.lastResumeReport.resumedCount} 个会话`);
     }
     lines.push(
-      `- 可用命令：\`/dsh-host status\`（查状态）、\`/dsh-host reload\`（0打断刷界面）、\`/dsh-host sleep\`（仅息屏后台运行）、\`/dsh-host auto-sleep on|off\`（自动息屏开关）、\`/dsh-host restart wait\`（等任务完自动重启）、\`/dsh-host restart force\`（立刻重启并自动续跑）、\`/dsh-host cancel\`（取消排队）`
+      `- 可用命令：\`/dsh-host status\`（查状态）、\`/dsh-host reload\`（0打断刷界面）、\`/dsh-host sleep\`（仅息屏后台运行）、\`/dsh-host auto-sleep on|off\`（自动息屏开关）、\`/dsh-host auto-resume on|off\`（重启自动续跑开关）、\`/dsh-host restart wait\`（等任务完自动重启）、\`/dsh-host restart force\`（立刻重启并自动续跑）、\`/dsh-host cancel\`（取消排队）`
     );
     return { kind: "success", text: lines.join("\n") };
   }
@@ -1471,6 +1754,12 @@ export function createHostOpsController({
     disposed = true;
     inFlightUpdateCheck = null;
     clearPendingRestartState();
+    if (typeof offLiveSessionTracker === "function") {
+      try {
+        offLiveSessionTracker();
+      } catch {}
+      offLiveSessionTracker = null;
+    }
     if (resumeBootTimer) {
       clearTimeout(resumeBootTimer);
       resumeBootTimer = null;
@@ -1494,6 +1783,8 @@ export function createHostOpsController({
     triggerUiReload,
     triggerRestart,
     cancelPendingRestart,
+    getAutoResumeStatus,
+    setAutoResumeEnabled,
     runPendingAutoResume,
     evaluateDrainTick,
     markDshGoSession,
