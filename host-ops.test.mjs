@@ -44,11 +44,13 @@ test("extractVersionFromFilename extracts rc and release versions", () => {
   assert.equal(extractVersionFromFilename("deepseek-harness-0.3.0-mac-arm64.zip"), "0.3.0");
 });
 
-test("buildDetachedRestartScript contains graceful quit, relaunch and verify pass", () => {
-  const script = buildDetachedRestartScript({ appPath: "/Applications/DeepSeek Harness.app" });
+test("buildDetachedRestartScript contains graceful quit, exact main PID handling, relaunch and verify pass", () => {
+  const script = buildDetachedRestartScript({ appPath: "/Applications/DeepSeek Harness.app", mainPid: 27344 });
   assert.match(script, /tell application "DeepSeek Harness" to quit/);
+  assert.match(script, /TARGET_PIDS="27344"/);
   assert.match(script, /open -a '\/Applications\/DeepSeek Harness\.app'/);
-  assert.match(script, /if ! pgrep -x 'DeepSeek Harness'/);
+  assert.match(script, /if \[ -z "\$\(find_main_pids\)" \]; then/);
+  assert.doesNotMatch(script, /pgrep -x/);
 });
 
 test("createHostOpsController blocks restart when sessions active unless forced, and throttles repeats", async () => {
@@ -400,5 +402,90 @@ test("第7轮安全攻防：host-ops AppleScript注入防御、Origin:null 拒�
     assert.equal(r413.out.status, 413);
   } finally {
     ctrl.dispose();
+  }
+});
+
+test("dual-display auto-sleep triggers only when DSH Go active + >=2 displays awake + HID idle >= 180s, and supports manual toggle/sleep", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-display-sleep-"));
+  const cfgPath = path.join(tmpDir, "display-sleep.json");
+  let now = 1_000_000;
+  let sleepCalls = 0;
+  let displayState = { ok: true, count: 2, anyAwake: true, displays: [{ id: 1, asleep: false }, { id: 3, asleep: false }] };
+  let hidIdleSec = 60;
+
+  const ctrl = createHostOpsController({
+    resumeBootDelayMs: -1,
+    displaySleepConfigPath: cfgPath,
+    displaySleepPollMs: 0,
+    nowFn: () => now,
+    probeDisplayStateFn: async () => displayState,
+    probeHidIdleSecFn: async () => hidIdleSec,
+    sleepDisplaysFn: async () => {
+      sleepCalls += 1;
+      return { ok: true, message: "ok" };
+    }
+  });
+
+  try {
+    // 1. DSH Go inactive -> does not sleep
+    let res = await ctrl.evaluateAutoDisplaySleep();
+    assert.equal(res.triggered, false);
+    assert.equal(res.reason, "dsh_go_inactive");
+
+    // 2. DSH Go active, dual display, but user active at desk (< 180s) -> does not sleep
+    ctrl.markDshGoSession(true, "test");
+    res = await ctrl.evaluateAutoDisplaySleep();
+    assert.equal(res.triggered, false);
+    assert.equal(res.reason, "user_active_at_desk");
+    assert.equal(sleepCalls, 0);
+
+    // 3. Single display even if idle >= 180s -> does not sleep
+    displayState = { ok: true, count: 1, anyAwake: true, displays: [{ id: 1, asleep: false }] };
+    hidIdleSec = 240;
+    res = await ctrl.evaluateAutoDisplaySleep();
+    assert.equal(res.triggered, false);
+    assert.equal(res.reason, "single_display");
+    assert.equal(sleepCalls, 0);
+
+    // 4. Dual display awake + DSH Go active + idle >= 180s -> sleeps automatically
+    displayState = { ok: true, count: 2, anyAwake: true, displays: [{ id: 1, asleep: false }, { id: 3, asleep: false }] };
+    res = await ctrl.evaluateAutoDisplaySleep();
+    assert.equal(res.triggered, true);
+    assert.equal(res.reason, "slept");
+    assert.equal(sleepCalls, 1);
+
+    // 5. Cooldown prevents immediate re-trigger
+    res = await ctrl.evaluateAutoDisplaySleep();
+    assert.equal(res.triggered, false);
+    assert.equal(res.reason, "cooldown");
+
+    // 6. Toggle off persists to config file and blocks auto-sleep
+    now += 120_000;
+    const toggleOff = ctrl.setAutoDisplaySleep(false);
+    assert.equal(toggleOff.ok, true);
+    assert.equal(toggleOff.displaySleep.enabled, false);
+    res = await ctrl.evaluateAutoDisplaySleep();
+    assert.equal(res.triggered, false);
+    assert.equal(res.reason, "disabled");
+
+    // 7. Manual sleep still works immediately when auto-sleep is off
+    const manual = await ctrl.triggerDisplaySleep({ reason: "dsh-go-manual", manual: true });
+    assert.equal(manual.ok, true);
+    assert.equal(sleepCalls, 2);
+
+    // 8. Reload increments reloadSeq and ?ping=1 exposes it
+    const r1 = ctrl.triggerUiReload("dsh-go-native");
+    assert.equal(r1.reloadSeq, 1);
+    const out = { status: 0, body: "" };
+    await ctrl.handleHttpRequest(
+      { method: "GET", url: "/api/dsh-go-effort/host-ops?ping=1", headers: { origin: "http://127.0.0.1:49518" } },
+      { writeHead(s) { out.status = s; }, end(b) { out.body = String(b || ""); } }
+    );
+    assert.equal(out.status, 200);
+    const ping = JSON.parse(out.body);
+    assert.equal(ping.reloadSeq, 1);
+  } finally {
+    ctrl.dispose();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

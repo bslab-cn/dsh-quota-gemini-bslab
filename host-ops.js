@@ -2,12 +2,13 @@ import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import crypto from "node:crypto";
-import { spawn, execFileSync } from "node:child_process";
+import { spawn, execFile, execFileSync } from "node:child_process";
 import { getDefaultWebGeminiQueueStatus } from "./web-gemini-runner.js";
 
 export const HOST_OPS_API_PATH = "/api/dsh-go-effort/host-ops";
 export const HOST_RELOAD_STREAM_PATH = "/api/dsh-go-effort/host-reload-stream";
 export const DEFAULT_RESUME_QUEUE_PATH = path.join(os.homedir(), ".dsh", "cache", "host-ops-resume.json");
+export const DEFAULT_DISPLAY_SLEEP_CONFIG_PATH = path.join(os.homedir(), ".dsh", "cache", "host-ops-display-sleep.json");
 
 const DEFAULT_APP_PATH = "/Applications/DeepSeek Harness.app";
 const DEFAULT_UPDATER_CACHE_DIR = path.join(os.homedir(), "Library", "Caches", "@deepseek-aidsh-desktop-updater");
@@ -20,6 +21,11 @@ const DEFAULT_DRAIN_QUIET_MS = 3_000;
 const DEFAULT_DRAIN_MAX_WAIT_MS = 30 * 60_000;
 const DEFAULT_RESUME_TTL_MS = 10 * 60_000;
 const DEFAULT_RESUME_BOOT_DELAY_MS = 6_000;
+const DEFAULT_DISPLAY_SLEEP_IDLE_SEC = 180;
+const DEFAULT_DISPLAY_SLEEP_MIN_DISPLAYS = 2;
+const DEFAULT_DISPLAY_SLEEP_POLL_MS = 15_000;
+const DEFAULT_DISPLAY_SLEEP_COOLDOWN_MS = 60_000;
+const DEFAULT_DSH_GO_ACTIVITY_TTL_MS = 10 * 60_000;
 const HOST_OPS_RESUME_SOURCE_KIND = "plugin:dsh-go-effort-resume";
 
 let dshCreateUserMessage = null;
@@ -425,13 +431,157 @@ function isAllowedHostOpsOrigin(req) {
   }
 }
 
+function execFileText(file, args, timeoutMs = 4000) {
+  return new Promise((resolve, reject) => {
+    execFile(file, args, { encoding: "utf8", timeout: timeoutMs }, (err, stdout, stderr) => {
+      if (err) {
+        reject(new Error(String(stderr || err.message || err).trim()));
+        return;
+      }
+      resolve(String(stdout ?? ""));
+    });
+  });
+}
+
+export function loadDisplaySleepConfig(filePath = DEFAULT_DISPLAY_SLEEP_CONFIG_PATH) {
+  const defaults = {
+    enabled: true,
+    idleThresholdSec: DEFAULT_DISPLAY_SLEEP_IDLE_SEC,
+    minDisplayCount: DEFAULT_DISPLAY_SLEEP_MIN_DISPLAYS
+  };
+  if (!filePath) return defaults;
+  try {
+    if (!fs.existsSync(filePath)) return defaults;
+    const raw = JSON.parse(fs.readFileSync(filePath, "utf8"));
+    const idle = Number(raw?.idleThresholdSec);
+    const minDisplays = Number(raw?.minDisplayCount);
+    return {
+      enabled: raw?.enabled !== false,
+      idleThresholdSec: Number.isFinite(idle) && idle >= 0 ? Math.round(idle) : defaults.idleThresholdSec,
+      minDisplayCount: Number.isFinite(minDisplays) && minDisplays >= 1 ? Math.round(minDisplays) : defaults.minDisplayCount
+    };
+  } catch {
+    return defaults;
+  }
+}
+
+export function saveDisplaySleepConfig(filePath = DEFAULT_DISPLAY_SLEEP_CONFIG_PATH, cfg = {}) {
+  if (!filePath) return false;
+  try {
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    const payload = {
+      enabled: cfg.enabled !== false,
+      idleThresholdSec: Number.isFinite(Number(cfg.idleThresholdSec))
+        ? Math.max(0, Math.round(Number(cfg.idleThresholdSec)))
+        : DEFAULT_DISPLAY_SLEEP_IDLE_SEC,
+      minDisplayCount: Number.isFinite(Number(cfg.minDisplayCount))
+        ? Math.max(1, Math.round(Number(cfg.minDisplayCount)))
+        : DEFAULT_DISPLAY_SLEEP_MIN_DISPLAYS,
+      updatedAt: new Date().toISOString()
+    };
+    fs.writeFileSync(filePath, JSON.stringify(payload, null, 2) + "\n", "utf8");
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function probeMacDisplayState() {
+  if (process.platform !== "darwin") {
+    return { ok: false, count: 0, anyAwake: false, displays: [], error: "unsupported_platform" };
+  }
+  const jxa = [
+    'ObjC.import("AppKit");',
+    'ObjC.import("CoreGraphics");',
+    "const screens = $.NSScreen.screens;",
+    "const n = Number(screens.count);",
+    "const list = [];",
+    "for (let i = 0; i < n; i++) {",
+    "  const s = screens.objectAtIndex(i);",
+    '  const did = Number(s.deviceDescription.objectForKey($("NSScreenNumber")).unsignedIntValue);',
+    "  list.push({",
+    "    id: did,",
+    '    name: String(ObjC.unwrap(s.localizedName) || ""),',
+    "    asleep: Boolean($.CGDisplayIsAsleep(did)),",
+    "    builtin: Boolean($.CGDisplayIsBuiltin(did)),",
+    "    main: Boolean($.CGDisplayIsMain(did))",
+    "  });",
+    "}",
+    "JSON.stringify({ count: n, anyAwake: list.some(x => !x.asleep), displays: list });"
+  ].join("\n");
+  try {
+    const out = await execFileText("/usr/bin/osascript", ["-l", "JavaScript", "-e", jxa], 4000);
+    const parsed = JSON.parse(out.trim());
+    const displays = Array.isArray(parsed?.displays) ? parsed.displays : [];
+    const count = Number.isFinite(Number(parsed?.count)) ? Number(parsed.count) : displays.length;
+    const anyAwake = typeof parsed?.anyAwake === "boolean" ? parsed.anyAwake : displays.some((d) => !d.asleep);
+    return { ok: true, count, anyAwake, displays };
+  } catch (err) {
+    return { ok: false, count: 0, anyAwake: false, displays: [], error: String(err?.message || err) };
+  }
+}
+
+export async function probeMacHidIdleSec() {
+  if (process.platform !== "darwin") return null;
+  try {
+    const out = await execFileText("/usr/sbin/ioreg", ["-c", "IOHIDSystem"], 3000);
+    const m = out.match(/"HIDIdleTime"\s*=\s*(\d+)/);
+    if (!m) return null;
+    const ns = Number(m[1]);
+    return Number.isFinite(ns) && ns >= 0 ? ns / 1e9 : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function triggerMacDisplaySleepNow() {
+  if (process.platform !== "darwin") {
+    return { ok: false, message: "仅支持 macOS 宿主机息屏。" };
+  }
+  try {
+    await execFileText("/usr/bin/pmset", ["displaysleepnow"], 4000);
+    return { ok: true, message: "已将电脑屏幕息屏（后台任务与网络继续运行）。" };
+  } catch (err) {
+    return { ok: false, message: `息屏指令执行失败：${String(err?.message || err)}` };
+  }
+}
+
+/**
+ * Resolve the exact main Electron application PID (excluding helper/MCP child processes
+ * such as `DeepSeek Harness .../mcp-sanitize.mjs`).
+ */
+export function resolveMainAppPid({ appPath = DEFAULT_APP_PATH, appName = "DeepSeek Harness", ppid = process.ppid } = {}) {
+  if (process.platform !== "darwin") return null;
+  const exactBin = `${String(appPath ?? DEFAULT_APP_PATH).replace(/\/+$/, "")}/Contents/MacOS/${String(appName ?? "DeepSeek Harness").trim()}`;
+  try {
+    const out = execFileSync("/bin/ps", ["-eo", "pid=,args="], { encoding: "utf8", timeout: 2500 });
+    const candidates = [];
+    for (const line of out.split(/\r?\n/)) {
+      const m = line.match(/^\s*(\d+)\s+(.+?)\s*$/);
+      if (!m) continue;
+      const pid = Number(m[1]);
+      const args = m[2];
+      if (args === exactBin) {
+        candidates.push(pid);
+      }
+    }
+    if (candidates.length === 0) return null;
+    if (ppid && candidates.includes(Number(ppid))) return Number(ppid);
+    return candidates[0];
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Build a detached shell script that gracefully quits DeepSeek Harness and
- * reliably relaunches it (with a second verification pass to avoid stranding).
+ * reliably relaunches it (without confusing MCP/Electron-as-Node child processes
+ * for the main app process).
  */
 export function buildDetachedRestartScript({
   appPath = DEFAULT_APP_PATH,
   appName = "DeepSeek Harness",
+  mainPid = null,
   delaySec = 1,
   quitWaitHalfSecs = 16,
   relaunchPauseSec = 1.5,
@@ -445,31 +595,44 @@ export function buildDetachedRestartScript({
   if (!rawAppName || rawAppName.startsWith("-") || /[\0\r\n]/.test(rawAppName)) {
     throw new Error("非法的重启应用名称");
   }
+  const safeMainPid = Number.isInteger(Number(mainPid)) && Number(mainPid) > 1 ? Number(mainPid) : null;
   const safeDelay = Math.min(60, Math.max(0.1, Number.isFinite(Number(delaySec)) ? Number(delaySec) : 1));
   const safeQuitWait = Math.min(120, Math.max(1, Math.round(Number.isFinite(Number(quitWaitHalfSecs)) ? Number(quitWaitHalfSecs) : 16)));
   const safeRelaunchPause = Math.min(60, Math.max(0.1, Number.isFinite(Number(relaunchPauseSec)) ? Number(relaunchPauseSec) : 1.5));
   const safeVerifyDelay = Math.min(60, Math.max(0.1, Number.isFinite(Number(verifyDelaySec)) ? Number(verifyDelaySec) : 5));
+  const exactBin = `${rawAppPath.replace(/\/+$/, "")}/Contents/MacOS/${rawAppName}`;
   const qPath = shellQuote(rawAppPath);
-  const qName = shellQuote(rawAppName);
+  const qExactBin = shellQuote(exactBin);
   const appleScriptName = escapeAppleScriptString(rawAppName);
   return [
+    `EXACT_BIN=${qExactBin}`,
+    `find_main_pids() { ps -eo pid=,args= | awk -v bin="$EXACT_BIN" '{ pid=$1; sub(/^[[:space:]]*[0-9]+[[:space:]]+/, ""); if ($0 == bin) print pid }'; }`,
     `sleep ${safeDelay}`,
+    safeMainPid
+      ? `TARGET_PIDS="${safeMainPid}"`
+      : `TARGET_PIDS="$(find_main_pids)"`,
     `osascript -e ${shellQuote(`tell application "${appleScriptName}" to quit`)} >/dev/null 2>&1 || true`,
+    `for p in $TARGET_PIDS; do kill -TERM "$p" >/dev/null 2>&1 || true; done`,
     `i=0`,
     `while [ "$i" -lt ${safeQuitWait} ]; do`,
-    `  pgrep -x ${qName} >/dev/null 2>&1 || break`,
+    `  ALIVE=""`,
+    `  for p in $TARGET_PIDS; do`,
+    `    if kill -0 "$p" >/dev/null 2>&1; then ALIVE="1"; fi`,
+    `  done`,
+    `  [ -z "$ALIVE" ] && break`,
     `  sleep 0.5`,
     `  i=$((i+1))`,
     `done`,
-    `if pgrep -x ${qName} >/dev/null 2>&1; then`,
-    `  pkill -TERM -x ${qName} >/dev/null 2>&1 || true`,
-    `  sleep 2`,
-    `fi`,
+    `for p in $TARGET_PIDS; do`,
+    `  if kill -0 "$p" >/dev/null 2>&1; then`,
+    `    kill -KILL "$p" >/dev/null 2>&1 || true`,
+    `  fi`,
+    `done`,
     `sleep ${safeRelaunchPause}`,
-    `open -a ${qPath} >/dev/null 2>&1 || true`,
+    `/usr/bin/open -a ${qPath} >/dev/null 2>&1 || true`,
     `sleep ${safeVerifyDelay}`,
-    `if ! pgrep -x ${qName} >/dev/null 2>&1; then`,
-    `  open -a ${qPath} >/dev/null 2>&1 || true`,
+    `if [ -z "$(find_main_pids)" ]; then`,
+    `  /usr/bin/open -n -a ${qPath} >/dev/null 2>&1 || true`,
     `fi`
   ].join("\n");
 }
@@ -528,6 +691,7 @@ export function createHostOpsController({
   appPath = DEFAULT_APP_PATH,
   cacheDir = null,
   resumeQueuePath = DEFAULT_RESUME_QUEUE_PATH,
+  displaySleepConfigPath = DEFAULT_DISPLAY_SLEEP_CONFIG_PATH,
   spawnImpl = spawn,
   fetchImpl = globalThis.fetch,
   nowFn = () => Date.now(),
@@ -536,11 +700,19 @@ export function createHostOpsController({
   drainMaxWaitMs = DEFAULT_DRAIN_MAX_WAIT_MS,
   resumeBootDelayMs = DEFAULT_RESUME_BOOT_DELAY_MS,
   resumeTtlMs = DEFAULT_RESUME_TTL_MS,
-  includeWebGeminiQueue = true
+  includeWebGeminiQueue = true,
+  displaySleepPollMs = DEFAULT_DISPLAY_SLEEP_POLL_MS,
+  displaySleepCooldownMs = DEFAULT_DISPLAY_SLEEP_COOLDOWN_MS,
+  dshGoActivityTtlMs = DEFAULT_DSH_GO_ACTIVITY_TTL_MS,
+  probeDisplayStateFn = probeMacDisplayState,
+  probeHidIdleSecFn = probeMacHidIdleSec,
+  sleepDisplaysFn = triggerMacDisplaySleepNow,
+  resolveMainAppPidFn = resolveMainAppPid
 } = {}) {
   const bootId = crypto.randomBytes(6).toString("hex");
   const startedAtMs = nowFn();
   const reloadClients = new Map();
+  let reloadSeq = 0;
   let lastRestartTriggeredAt = 0;
   let lastUpdateCache = null;
   let lastUpdateCachedAt = 0;
@@ -549,6 +721,17 @@ export function createHostOpsController({
   let lastResumeReport = null;
   let resumeBootTimer = null;
   let disposed = false;
+
+  // Dual-display auto-sleep state when using DSH Go away from desk
+  let displaySleepCfg = loadDisplaySleepConfig(displaySleepConfigPath);
+  let activeDshGoSessions = 0;
+  let lastDshGoActivityAt = 0;
+  let lastDisplaySleepAt = 0;
+  let lastDisplaySleepReason = null;
+  let lastDisplayProbe = null;
+  let lastHidIdleSec = null;
+  let displaySleepEvalPromise = null;
+  let displaySleepTimer = null;
 
   function resolveCacheDir(appInfo) {
     if (cacheDir) return cacheDir;
@@ -615,7 +798,8 @@ export function createHostOpsController({
       }
     }
 
-    const script = buildDetachedRestartScript({ appPath });
+    const mainPid = typeof resolveMainAppPidFn === "function" ? resolveMainAppPidFn({ appPath }) : null;
+    const script = buildDetachedRestartScript({ appPath, mainPid });
     if (!dryRun) {
       lastRestartTriggeredAt = now;
       clearPendingRestartState();
@@ -802,6 +986,157 @@ export function createHostOpsController({
     return lastResumeReport;
   }
 
+  function isDshGoActive(now = nowFn()) {
+    if (activeDshGoSessions > 0) return true;
+    return lastDshGoActivityAt > 0 && now - lastDshGoActivityAt <= dshGoActivityTtlMs;
+  }
+
+  function getDisplaySleepStatus(now = nowFn()) {
+    return {
+      enabled: Boolean(displaySleepCfg.enabled),
+      idleThresholdSec: displaySleepCfg.idleThresholdSec,
+      minDisplayCount: displaySleepCfg.minDisplayCount,
+      dshGoActive: isDshGoActive(now),
+      activeDshGoSessions,
+      lastDshGoActivityAt: lastDshGoActivityAt ? new Date(lastDshGoActivityAt).toISOString() : null,
+      lastDisplaySleepAt: lastDisplaySleepAt ? new Date(lastDisplaySleepAt).toISOString() : null,
+      lastDisplaySleepReason,
+      displayCount: lastDisplayProbe?.ok ? lastDisplayProbe.count : null,
+      anyAwake: lastDisplayProbe?.ok ? lastDisplayProbe.anyAwake : null,
+      displays: lastDisplayProbe?.ok ? lastDisplayProbe.displays : [],
+      hidIdleSec: lastHidIdleSec !== null ? Math.round(lastHidIdleSec) : null
+    };
+  }
+
+  function setAutoDisplaySleep(enabled, { idleThresholdSec } = {}) {
+    const nextEnabled = Boolean(enabled);
+    const nextIdle =
+      idleThresholdSec !== undefined && Number.isFinite(Number(idleThresholdSec)) && Number(idleThresholdSec) >= 0
+        ? Math.round(Number(idleThresholdSec))
+        : displaySleepCfg.idleThresholdSec;
+    displaySleepCfg = {
+      ...displaySleepCfg,
+      enabled: nextEnabled,
+      idleThresholdSec: nextIdle
+    };
+    saveDisplaySleepConfig(displaySleepConfigPath, displaySleepCfg);
+    writeLog("host-ops: display auto-sleep config updated", displaySleepCfg);
+    if (nextEnabled) {
+      void evaluateAutoDisplaySleep();
+    }
+    const mins = Math.round((displaySleepCfg.idleThresholdSec / 60) * 10) / 10;
+    return {
+      ok: true,
+      action: "auto-sleep",
+      displaySleep: getDisplaySleepStatus(),
+      message: nextEnabled
+        ? `已开启「双屏自动息屏」（使用 DSH Go 且主副双屏连在一起、键鼠空闲满 ${mins} 分钟时自动仅息屏，后台照常运行）。`
+        : "已关闭「双屏自动息屏」，电脑屏幕将保持常亮。"
+    };
+  }
+
+  async function triggerDisplaySleep({ reason = "manual", manual = true } = {}) {
+    const res = await sleepDisplaysFn();
+    if (res?.ok) {
+      lastDisplaySleepAt = nowFn();
+      lastDisplaySleepReason = reason;
+      if (lastDisplayProbe?.ok) {
+        lastDisplayProbe = {
+          ...lastDisplayProbe,
+          anyAwake: false,
+          displays: lastDisplayProbe.displays.map((d) => ({ ...d, asleep: true }))
+        };
+      }
+      writeLog("host-ops: display sleep executed", { reason, manual });
+    } else {
+      writeLog("host-ops: display sleep failed", { reason, manual, error: res?.message || "unknown" });
+    }
+    return {
+      ok: Boolean(res?.ok),
+      action: "sleep-display",
+      reason,
+      manual,
+      displaySleep: getDisplaySleepStatus(),
+      message: res?.message || (res?.ok ? "已将电脑屏幕息屏（后台继续运行）。" : "屏幕息屏失败。")
+    };
+  }
+
+  async function evaluateAutoDisplaySleep({ forceProbe = false } = {}) {
+    if (disposed) return { triggered: false, reason: "disposed" };
+    if (displaySleepEvalPromise) return displaySleepEvalPromise;
+    const now = nowFn();
+    if (!forceProbe) {
+      if (!displaySleepCfg.enabled) return { triggered: false, reason: "disabled" };
+      if (!isDshGoActive(now)) return { triggered: false, reason: "dsh_go_inactive" };
+      if (lastDisplaySleepAt > 0 && now - lastDisplaySleepAt < displaySleepCooldownMs) {
+        return { triggered: false, reason: "cooldown" };
+      }
+    }
+
+    const task = (async () => {
+      const [probe, idleSec] = await Promise.all([probeDisplayStateFn(), probeHidIdleSecFn()]);
+      lastDisplayProbe = probe;
+      lastHidIdleSec = idleSec;
+
+      if (!displaySleepCfg.enabled) return { triggered: false, reason: "disabled", probe, idleSec };
+      if (!isDshGoActive(nowFn())) return { triggered: false, reason: "dsh_go_inactive", probe, idleSec };
+      if (!probe?.ok) return { triggered: false, reason: "probe_failed", probe, idleSec };
+      if (probe.count < displaySleepCfg.minDisplayCount) {
+        return { triggered: false, reason: "single_display", probe, idleSec };
+      }
+      if (!probe.anyAwake) {
+        return { triggered: false, reason: "already_asleep", probe, idleSec };
+      }
+      if (idleSec === null || idleSec < displaySleepCfg.idleThresholdSec) {
+        return { triggered: false, reason: "user_active_at_desk", probe, idleSec };
+      }
+      if (lastDisplaySleepAt > 0 && nowFn() - lastDisplaySleepAt < displaySleepCooldownMs) {
+        return { triggered: false, reason: "cooldown", probe, idleSec };
+      }
+
+      const sleepRes = await triggerDisplaySleep({ reason: "dsh-go-dual-display-idle", manual: false });
+      return { triggered: Boolean(sleepRes.ok), reason: sleepRes.ok ? "slept" : "sleep_failed", probe, idleSec, sleepRes };
+    })().finally(() => {
+      if (displaySleepEvalPromise === task) displaySleepEvalPromise = null;
+    });
+
+    displaySleepEvalPromise = task;
+    return task;
+  }
+
+  function recordDshGoActivity(source = "dsh-go") {
+    if (disposed) return;
+    lastDshGoActivityAt = nowFn();
+    writeLog("host-ops: recorded DSH Go activity", { source, activeDshGoSessions });
+    if (displaySleepCfg.enabled) {
+      void evaluateAutoDisplaySleep();
+    }
+  }
+
+  function markDshGoSession(active, source = "dsh-go") {
+    if (disposed) return;
+    if (active) {
+      activeDshGoSessions += 1;
+      lastDshGoActivityAt = nowFn();
+      if (displaySleepCfg.enabled) {
+        void evaluateAutoDisplaySleep();
+      }
+    } else {
+      activeDshGoSessions = Math.max(0, activeDshGoSessions - 1);
+      lastDshGoActivityAt = nowFn();
+    }
+    writeLog("host-ops: DSH Go session count updated", { source, activeDshGoSessions });
+  }
+
+  if (displaySleepPollMs > 0) {
+    displaySleepTimer = setInterval(() => {
+      if (displaySleepCfg.enabled && isDshGoActive()) {
+        void evaluateAutoDisplaySleep();
+      }
+    }, Math.max(1_000, displaySleepPollMs));
+    displaySleepTimer.unref?.();
+  }
+
   // 启动后自动检查是否有强重启前遗留的续跑断点
   if (resumeQueuePath && resumeBootDelayMs >= 0) {
     resumeBootTimer = setTimeout(() => {
@@ -856,9 +1191,15 @@ export function createHostOpsController({
     );
 
     const now = nowFn();
+    try {
+      const [probe, idleSec] = await Promise.all([probeDisplayStateFn(), probeHidIdleSecFn()]);
+      lastDisplayProbe = probe;
+      lastHidIdleSec = idleSec;
+    } catch {}
     return {
       ok: true,
       bootId,
+      reloadSeq,
       pid: process.pid,
       hostName: os.hostname(),
       platform: process.platform,
@@ -876,12 +1217,14 @@ export function createHostOpsController({
       pendingRestart: getPendingRestartSnapshot(now),
       lastResumeReport,
       connectedUiClients: reloadClients.size,
+      displaySleep: getDisplaySleepStatus(now),
       restarting: lastRestartTriggeredAt > 0 && now - lastRestartTriggeredAt < RESTART_COOLDOWN_MS
     };
   }
 
   function triggerUiReload(reason = "remote") {
-    const payload = JSON.stringify({ type: "reload", reason, ts: nowFn() });
+    reloadSeq += 1;
+    const payload = JSON.stringify({ type: "reload", reason, seq: reloadSeq, ts: nowFn() });
     let notified = 0;
     for (const [res, keepAlive] of Array.from(reloadClients.entries())) {
       try {
@@ -892,15 +1235,16 @@ export function createHostOpsController({
         reloadClients.delete(res);
       }
     }
-    writeLog("host-ops: UI reload broadcast", { reason, notified });
+    writeLog("host-ops: UI reload broadcast", { reason, reloadSeq, notified });
     return {
       ok: true,
       action: "reload",
+      reloadSeq,
       notifiedClients: notified,
       message:
         notified > 0
           ? `已向电脑端 ${notified} 个界面窗口发送刷新指令（后台在途任务不受影响）。`
-          : "已发送刷新信号（当前未检测到打开的电脑端前端窗口，若桌面版已最小化或未加载扩展界面可直接使用「等任务完后重启」）。"
+          : `已下发刷新信号（序号 #${reloadSeq}，若电脑端桌面窗口开着将在几秒内自动刷新；未开窗口时可直接点「立刻重启」）。`
     };
   }
 
@@ -963,7 +1307,7 @@ export function createHostOpsController({
       "cache-control": "no-cache, no-transform",
       connection: "keep-alive"
     });
-    res.write(`event: hello\ndata: ${JSON.stringify({ bootId, ts: nowFn() })}\n\n`);
+    res.write(`event: hello\ndata: ${JSON.stringify({ bootId, reloadSeq, ts: nowFn() })}\n\n`);
     const keepAlive = setInterval(() => {
       try {
         res.write(`: ping ${nowFn()}\n\n`);
@@ -988,6 +1332,9 @@ export function createHostOpsController({
       const method = String(req.method ?? "GET").toUpperCase();
       if (method === "GET") {
         const url = new URL(req.url || "/", "http://localhost");
+        if (url.searchParams.get("ping") === "1" || url.searchParams.get("ping") === "true") {
+          return sendJson(res, 200, { ok: true, bootId, reloadSeq, ts: nowFn() });
+        }
         const checkUpdate = url.searchParams.get("checkUpdate") === "1" || url.searchParams.get("checkUpdate") === "true";
         const status = await getStatus({ checkUpdate });
         return sendJson(res, 200, status);
@@ -1001,6 +1348,16 @@ export function createHostOpsController({
         }
         if (action === "reload" || action === "refresh") {
           const result = triggerUiReload(String(body?.reason ?? "dsh-go"));
+          return sendJson(res, 200, result);
+        }
+        if (action === "sleep-display" || action === "sleep") {
+          const result = await triggerDisplaySleep({ reason: String(body?.reason ?? "http"), manual: true });
+          return sendJson(res, result.ok ? 200 : 500, result);
+        }
+        if (action === "auto-sleep" || action === "toggle-auto-sleep") {
+          const nextEnabled =
+            typeof body?.enabled === "boolean" ? body.enabled : !displaySleepCfg.enabled;
+          const result = setAutoDisplaySleep(nextEnabled, { idleThresholdSec: body?.idleThresholdSec });
           return sendJson(res, 200, result);
         }
         if (action === "cancel-restart" || action === "cancel") {
@@ -1038,6 +1395,18 @@ export function createHostOpsController({
       const res = triggerUiReload("slash-command");
       return { kind: "success", text: res.message };
     }
+    if (sub === "sleep" || sub === "sleep-display" || sub === "screen-off") {
+      const res = await triggerDisplaySleep({ reason: "slash-command", manual: true });
+      return { kind: res.ok ? "success" : "error", text: res.message };
+    }
+    if (sub === "auto-sleep" || sub === "autosleep") {
+      const arg = parts[1] || "";
+      let nextEnabled = !displaySleepCfg.enabled;
+      if (arg === "on" || arg === "enable" || arg === "1" || arg === "true") nextEnabled = true;
+      else if (arg === "off" || arg === "disable" || arg === "0" || arg === "false") nextEnabled = false;
+      const res = setAutoDisplaySleep(nextEnabled);
+      return { kind: "success", text: res.message };
+    }
     if (sub === "cancel" || sub === "abort") {
       const res = cancelPendingRestart();
       return { kind: "success", text: res.message };
@@ -1073,7 +1442,16 @@ export function createHostOpsController({
           ? `已就绪（${st.pendingUpdate.version || st.pendingUpdate.fileName}，重启即可生效）`
           : "无待安装新包"
       }`,
-      `- 活跃任务：${st.activeSessions?.count || 0} 个 · 在线桌面窗口：${st.connectedUiClients} 个`
+      `- 活跃任务：${st.activeSessions?.count || 0} 个 · 在线桌面窗口：${st.connectedUiClients} 个`,
+      `- 双屏息屏：${
+        st.displaySleep?.enabled
+          ? `自动息屏已开（双屏+键鼠空闲 ${Math.round((st.displaySleep.idleThresholdSec || 180) / 60)} 分钟）`
+          : "自动息屏已关"
+      }${
+        st.displaySleep?.displayCount !== null && st.displaySleep?.displayCount !== undefined
+          ? ` · 当前 ${st.displaySleep.displayCount} 块屏（${st.displaySleep.anyAwake ? "亮屏" : "已息屏"}）`
+          : ""
+      }`
     ];
     if (st.pendingRestart?.active) {
       lines.push(
@@ -1084,7 +1462,7 @@ export function createHostOpsController({
       lines.push(`- 🔁 上次强重启自动续跑：已自动唤醒 ${st.lastResumeReport.resumedCount} 个会话`);
     }
     lines.push(
-      `- 可用命令：\`/dsh-host status\`（查状态）、\`/dsh-host reload\`（0打断刷界面）、\`/dsh-host restart wait\`（等任务完自动重启）、\`/dsh-host restart force\`（立刻重启并自动续跑）、\`/dsh-host cancel\`（取消排队）`
+      `- 可用命令：\`/dsh-host status\`（查状态）、\`/dsh-host reload\`（0打断刷界面）、\`/dsh-host sleep\`（仅息屏后台运行）、\`/dsh-host auto-sleep on|off\`（自动息屏开关）、\`/dsh-host restart wait\`（等任务完自动重启）、\`/dsh-host restart force\`（立刻重启并自动续跑）、\`/dsh-host cancel\`（取消排队）`
     );
     return { kind: "success", text: lines.join("\n") };
   }
@@ -1096,6 +1474,10 @@ export function createHostOpsController({
     if (resumeBootTimer) {
       clearTimeout(resumeBootTimer);
       resumeBootTimer = null;
+    }
+    if (displaySleepTimer) {
+      clearInterval(displaySleepTimer);
+      displaySleepTimer = null;
     }
     for (const [res, keepAlive] of Array.from(reloadClients.entries())) {
       clearInterval(keepAlive);
@@ -1114,6 +1496,12 @@ export function createHostOpsController({
     cancelPendingRestart,
     runPendingAutoResume,
     evaluateDrainTick,
+    markDshGoSession,
+    recordDshGoActivity,
+    getDisplaySleepStatus,
+    setAutoDisplaySleep,
+    triggerDisplaySleep,
+    evaluateAutoDisplaySleep,
     handleReloadStream,
     handleHttpRequest,
     handleSlashCommand,

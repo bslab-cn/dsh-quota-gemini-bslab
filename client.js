@@ -1839,23 +1839,142 @@ window.__ModuleLoader__.load({
         const disposers = [];
 
         if (typeof window !== "undefined" && typeof window.EventSource === "function") {
-          try {
-            const es = new window.EventSource("/api/dsh-go-effort/host-reload-stream");
-            const onReload = () => {
+          let stopped = false;
+          let es = null;
+          let sseConnected = false;
+          let reconnectTimer = null;
+          let pollTimer = null;
+          let retryAttempt = 0;
+          let knownBootId = null;
+          let knownReloadSeq = null;
+          let reloading = false;
+          const setTimer =
+            typeof window.setTimeout === "function"
+              ? window.setTimeout.bind(window)
+              : typeof setTimeout === "function"
+                ? setTimeout
+                : null;
+          const clearTimer =
+            typeof window.clearTimeout === "function"
+              ? window.clearTimeout.bind(window)
+              : typeof clearTimeout === "function"
+                ? clearTimeout
+                : null;
+          const setLoop =
+            typeof window.setInterval === "function"
+              ? window.setInterval.bind(window)
+              : typeof setInterval === "function"
+                ? setInterval
+                : null;
+          const clearLoop =
+            typeof window.clearInterval === "function"
+              ? window.clearInterval.bind(window)
+              : typeof clearInterval === "function"
+                ? clearInterval
+                : null;
+
+          const triggerReloadOnce = () => {
+            if (reloading || stopped) return;
+            reloading = true;
+            try {
+              window.location.reload();
+            } catch {}
+          };
+
+          const handleSeqObservation = (bootId, seq) => {
+            if (typeof seq !== "number" || !Number.isFinite(seq)) return;
+            if (knownBootId === null) {
+              knownBootId = bootId || "";
+              knownReloadSeq = seq;
+              return;
+            }
+            if (bootId && knownBootId && bootId !== knownBootId) {
+              knownBootId = bootId;
+              knownReloadSeq = seq;
+              return;
+            }
+            if (knownReloadSeq !== null && seq > knownReloadSeq) {
+              knownReloadSeq = seq;
+              triggerReloadOnce();
+            }
+          };
+
+          let esCleanup = null;
+          const closeCurrentEs = () => {
+            if (typeof esCleanup === "function") {
               try {
-                window.location.reload();
+                esCleanup();
               } catch {}
-            };
-            es.addEventListener("reload", onReload);
-            disposers.push(() => {
-              try {
-                es.removeEventListener?.("reload", onReload);
-                es.close();
-              } catch {}
-            });
-          } catch (err) {
-            console.warn("[dsh-go-effort] failed to connect host-reload-stream:", err);
-          }
+              esCleanup = null;
+            }
+            try {
+              es?.close();
+            } catch {}
+            es = null;
+          };
+
+          const connectReloadStream = () => {
+            if (stopped) return;
+            closeCurrentEs();
+            try {
+              es = new window.EventSource("/api/dsh-go-effort/host-reload-stream", { withCredentials: true });
+              const onHello = (ev) => {
+                sseConnected = true;
+                retryAttempt = 0;
+                try {
+                  const data = JSON.parse(ev?.data || "{}");
+                  handleSeqObservation(data?.bootId, Number(data?.reloadSeq));
+                } catch {}
+              };
+              const onReload = () => triggerReloadOnce();
+              const onError = () => {
+                sseConnected = false;
+                closeCurrentEs();
+                if (stopped) return;
+                const delay = Math.min(30_000, 3_000 * Math.pow(2, Math.min(retryAttempt, 4)));
+                retryAttempt += 1;
+                if (setTimer) reconnectTimer = setTimer(connectReloadStream, delay);
+              };
+              es.addEventListener("hello", onHello);
+              es.addEventListener("reload", onReload);
+              es.addEventListener("error", onError);
+              const curEs = es;
+              esCleanup = () => {
+                curEs.removeEventListener?.("hello", onHello);
+                curEs.removeEventListener?.("reload", onReload);
+                curEs.removeEventListener?.("error", onError);
+              };
+            } catch (err) {
+              sseConnected = false;
+              console.warn("[dsh-go-effort] failed to connect host-reload-stream:", err);
+            }
+          };
+
+          const pollReloadPing = async () => {
+            if (stopped || reloading || sseConnected) return;
+            if (typeof document !== "undefined" && document.hidden) return;
+            if (typeof fetch !== "function") return;
+            try {
+              const res = await fetch("/api/dsh-go-effort/host-ops?ping=1", {
+                credentials: "same-origin",
+                cache: "no-store",
+              });
+              if (!res.ok) return;
+              const data = await res.json();
+              handleSeqObservation(data?.bootId, Number(data?.reloadSeq));
+            } catch {}
+          };
+
+          connectReloadStream();
+          if (setLoop) pollTimer = setLoop(() => void pollReloadPing(), 12_000);
+
+          disposers.push(() => {
+            stopped = true;
+            sseConnected = false;
+            if (reconnectTimer && clearTimer) clearTimer(reconnectTimer);
+            if (pollTimer && clearLoop) clearLoop(pollTimer);
+            closeCurrentEs();
+          });
         }
 
         if (comps && ctx?.slots && typeof ctx.slots.inject === "function" && typeof ctx.slots.register === "function") {

@@ -393,18 +393,39 @@ function buildQuotaPanelView(locale) {
   };
 }
 
-function buildInitialHostOpsData(locale) {
+function formatDisplaySleepSummary(ds, locale) {
+  if (!ds || typeof ds !== "object") {
+    return t(locale, "自动息屏已开（3分钟）", "Auto sleep ON (3m)");
+  }
+  const mins = Math.max(0, Math.round((Number(ds.idleThresholdSec ?? 180) / 60) * 10) / 10);
+  const modeStr = ds.enabled
+    ? t(locale, `自动息屏开(${mins}分)`, `Auto ON (${mins}m)`)
+    : t(locale, "自动息屏关", "Auto OFF");
+  if (typeof ds.displayCount === "number") {
+    const screenStr =
+      ds.displayCount >= 2
+        ? ds.anyAwake === false
+          ? t(locale, "双屏已息屏", "Dual asleep")
+          : t(locale, "双屏亮屏", "Dual awake")
+        : t(locale, `${ds.displayCount}屏模式`, `${ds.displayCount} display`);
+    return `${screenStr} · ${modeStr}`;
+  }
+  return modeStr;
+}
+
+function buildInitialHostOpsData(locale, displaySleep = null) {
   return {
     calloutText: t(
       locale,
-      "点「刷新状态」检查电脑端版本更新与运行中任务，也可零打断刷新界面或预约空闲重启。",
-      "Tap Refresh Status to inspect host updates and active tasks, reload UI, or queue a safe restart.",
+      "点「刷新状态」检查电脑端版本、双屏状态与运行中任务，也可一键息屏、刷新界面或重启电脑端。",
+      "Tap Refresh Status to inspect host updates, dual-display sleep, and active tasks.",
     ),
     calloutTone: "info",
     hostName: os.hostname(),
     currentVersion: "—",
     activeTasks: "—",
     restartStatus: t(locale, "无排队重启", "No pending restart"),
+    displaySleepStatus: truncateText(formatDisplaySleepSummary(displaySleep, locale), 64),
   };
 }
 
@@ -464,6 +485,7 @@ function buildLiveHostOpsData(status, locale) {
     currentVersion: truncateText(versionStr, 48),
     activeTasks: String(activeCount),
     restartStatus: truncateText(restartStatus, 64),
+    displaySleepStatus: truncateText(formatDisplaySleepSummary(status?.displaySleep, locale), 64),
   };
 }
 
@@ -483,6 +505,7 @@ function buildHostOpsPanelView(locale) {
           { label: t(locale, "宿主机", "Host"), value: { $: "data.hostName" } },
           { label: t(locale, "桌面端版本", "Version"), value: { $: "data.currentVersion" } },
           { label: t(locale, "运行中任务", "Active Tasks"), value: { $: "data.activeTasks" } },
+          { label: t(locale, "双屏息屏", "Display Sleep"), value: { $: "data.displaySleepStatus" } },
           { label: t(locale, "重启状态", "Restart"), value: { $: "data.restartStatus" } },
         ],
       },
@@ -490,8 +513,11 @@ function buildHostOpsPanelView(locale) {
         type: "actions",
         items: [
           { label: t(locale, "刷新状态", "Refresh Status"), icon: "refresh", style: "primary", action: "host-refresh" },
-          { label: t(locale, "零打断刷界面", "Reload UI"), icon: "bolt", style: "plain", action: "host-reload" },
+          { label: t(locale, "立即息屏", "Sleep Display"), icon: "moon", style: "plain", action: "host-sleep-display" },
+          { label: t(locale, "开关自动息屏", "Toggle Auto Sleep"), icon: "bolt", style: "plain", action: "host-toggle-auto-sleep" },
+          { label: t(locale, "零打断刷界面", "Reload UI"), icon: "refresh", style: "plain", action: "host-reload" },
           { label: t(locale, "任务完后重启", "Restart on Idle"), icon: "clock", style: "plain", action: "host-restart-wait" },
+          { label: t(locale, "立刻重启", "Restart Now"), icon: "bolt", style: "plain", action: "host-restart-now" },
           { label: t(locale, "取消排队重启", "Cancel Restart"), icon: "pin", style: "plain", action: "host-cancel" },
         ],
       },
@@ -705,15 +731,18 @@ export function registerGoEffortDshGoNative(
 
     push();
     changeListeners.add(push);
+    hostOps?.markDshGoSession?.(true, "dsh-go-subscribe");
     return () => {
       active = false;
       changeListeners.delete(push);
+      hostOps?.markDshGoSession?.(false, "dsh-go-unsubscribe");
     };
   };
 
   const safeSyncAction = (handler) => (rawScope, rawEvent) => {
     const scope = normalizeScope(rawScope);
     const event = normalizeEvent(rawEvent);
+    hostOps?.recordDshGoActivity?.(`action:${event.action || "sync"}`);
     try {
       return handler(scope, event);
     } catch (err) {
@@ -736,6 +765,7 @@ export function registerGoEffortDshGoNative(
   const safeAsyncAction = (handler) => async (rawScope, rawEvent) => {
     const scope = normalizeScope(rawScope);
     const event = normalizeEvent(rawEvent);
+    hostOps?.recordDshGoActivity?.(`action:${event.action || "async"}`);
     try {
       return await handler(scope, event);
     } catch (err) {
@@ -893,12 +923,15 @@ export function registerGoEffortDshGoNative(
         data: (_scope, emit, rawCaps) => {
           if (disposed || typeof emit !== "function") return () => {};
           const caps = normalizeCaps(rawCaps);
+          hostOps?.markDshGoSession?.(true, "host-ops-panel");
           try {
-            emit(buildInitialHostOpsData(caps.locale));
+            emit(buildInitialHostOpsData(caps.locale, hostOps?.getDisplaySleepStatus?.()));
           } catch (err) {
             writeLog?.("dshGo native host-ops emit error", String(err?.message || err));
           }
-          return () => {};
+          return () => {
+            hostOps?.markDshGoSession?.(false, "host-ops-panel");
+          };
         },
         actions: {
           "host-refresh": safeAsyncAction((scope, event) =>
@@ -982,6 +1015,96 @@ export function registerGoEffortDshGoNative(
                 return {
                   ...(patch ? { patch } : {}),
                   toast: clampToast(res.message || t(event.locale, "已预约任务结束后重启", "Queued idle restart")),
+                };
+              },
+            }),
+          ),
+          "host-sleep-display": safeAsyncAction((_scope, event) =>
+            guard.runGuarded({
+              actionKey: "host-sleep-display",
+              requestId: event.requestId,
+              cooldownMs: 2_000,
+              inFlightMessage: t(event.locale, "正在息屏，请稍候", "Sleeping display"),
+              cooldownMessage: t(event.locale, "已执行息屏，请勿重复连点", "Display sleep sent"),
+              fn: async () => {
+                if (!hostOps || typeof hostOps.triggerDisplaySleep !== "function") {
+                  return { toast: clampToast(t(event.locale, "宿主机息屏控制器未就绪", "Display sleep unavailable")) };
+                }
+                const res = await hostOps.triggerDisplaySleep({ reason: "dsh-go-manual", manual: true });
+                writeLog?.("dshGo native host-sleep-display", { ok: res?.ok });
+                return {
+                  patch: {
+                    displaySleepStatus: truncateText(formatDisplaySleepSummary(res?.displaySleep, event.locale), 64),
+                    calloutTone: res?.ok ? "good" : "warn",
+                    calloutText: truncateText(
+                      res?.message || t(event.locale, "已将电脑屏幕息屏（后台继续运行）", "Display put to sleep"),
+                      200,
+                    ),
+                  },
+                  toast: clampToast(res?.message || t(event.locale, "电脑屏幕已息屏", "Display asleep")),
+                };
+              },
+            }),
+          ),
+          "host-toggle-auto-sleep": safeSyncAction((_scope, event) =>
+            guard.runGuardedSync({
+              actionKey: "host-toggle-auto-sleep",
+              requestId: event.requestId,
+              cooldownMs: 800,
+              cooldownMessage: t(event.locale, "刚刚切换过自动息屏，请稍候", "Toggled just now"),
+              fn: () => {
+                if (!hostOps || typeof hostOps.setAutoDisplaySleep !== "function") {
+                  return { toast: clampToast(t(event.locale, "宿主机息屏控制器未就绪", "Display sleep unavailable")) };
+                }
+                const cur = hostOps.getDisplaySleepStatus?.();
+                const nextEnabled = !(cur?.enabled !== false);
+                const res = hostOps.setAutoDisplaySleep(nextEnabled);
+                writeLog?.("dshGo native host-toggle-auto-sleep", { enabled: nextEnabled });
+                return {
+                  patch: {
+                    displaySleepStatus: truncateText(formatDisplaySleepSummary(res?.displaySleep, event.locale), 64),
+                    calloutTone: "info",
+                    calloutText: truncateText(res?.message || "", 200),
+                  },
+                  toast: clampToast(
+                    nextEnabled
+                      ? t(event.locale, "已开启双屏自动息屏(3分钟)", "Auto display sleep ON")
+                      : t(event.locale, "已关闭双屏自动息屏", "Auto display sleep OFF"),
+                  ),
+                };
+              },
+            }),
+          ),
+          "host-restart-now": safeSyncAction((scope, event) =>
+            guard.runGuardedSync({
+              actionKey: "host-restart-now",
+              requestId: event.requestId,
+              cooldownMs: 5_000,
+              inFlightMessage: t(event.locale, "正在触发重启，请稍候", "Triggering restart"),
+              cooldownMessage: t(event.locale, "重启已在执行中，请稍候重连", "Restart already triggered"),
+              fn: () => {
+                if (!hostOps || typeof hostOps.triggerRestart !== "function") {
+                  return { toast: clampToast(t(event.locale, "宿主机运维控制器未就绪", "Host ops unavailable")) };
+                }
+                const res = hostOps.triggerRestart({
+                  force: true,
+                  waitForIdle: false,
+                  autoResume: true,
+                  excludeSessionId: scope.sessionId || null,
+                });
+                writeLog?.("dshGo native host-restart-now", {
+                  ok: res?.ok,
+                  scheduled: res?.scheduled,
+                  savedResumeCount: res?.savedResumeCount,
+                });
+                if (!res || res.ok === false) {
+                  return {
+                    toast: clampToast(res?.message || t(event.locale, "触发重启失败", "Failed to restart")),
+                  };
+                }
+                return {
+                  patch: buildLiveHostOpsData({ restarting: true, activeSessions: { count: 0 }, displaySleep: hostOps.getDisplaySleepStatus?.() }, event.locale),
+                  toast: clampToast(res.message || t(event.locale, "已安排电脑端立刻重启", "Host restart scheduled")),
                 };
               },
             }),
