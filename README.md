@@ -86,7 +86,7 @@ dsh plugin add dsh-quota-gemini-bslab
 ### 通过 GitHub 安装
 
 ```bash
-dsh plugin add github:dawangjiaowolaixunshan-dot/dsh-quota-gemini-bslab
+dsh plugin add github:bslab-cn/dsh-quota-gemini-bslab
 ```
 
 ### 可选配置（`cordis.patch.yml`）
@@ -137,9 +137,9 @@ npm test
 
 | 组件 | 核心定位 | 与本插件的协同方式 |
 | :--- | :--- | :--- |
-| **[dsh-quota-gemini-bslab](https://github.com/dawangjiaowolaixunshan-dot/dsh-quota-gemini-bslab)**（本插件） | 双环 AI 额度/用量、智能思考、免费双子星 600K 直通与远程控制 | 负责模型层算力调度、双池余量透传、`/compact` 统一桥接与 `/dsh-host` 远程运维后端 |
-| **[dsh-compact-preview-bslab](https://github.com/dawangjiaowolaixunshan-dot/dsh-compact-preview-bslab)** | 上下文压缩、预览、侧栏置顶与办公文档直开全家桶 | 底栏按钮并排零冲突；共享 `/md` 长文阅读入口；将 `/compact` 桥接交由本插件统一维护 |
-| **[dsh-image-video-canvas-bslab](https://github.com/dawangjiaowolaixunshan-dot/dsh-image-video-canvas-bslab)** | 五通道多引擎 AI 生图与视频无限画布 | 共用本机 `BrowserOS neo` 通道习惯，形成“文稿/代码推理省额度 + 视觉/视频无限画布创作”全能工作台 |
+| **[dsh-quota-gemini-bslab](https://github.com/bslab-cn/dsh-quota-gemini-bslab)**（本插件） | 双环 AI 额度/用量、智能思考、免费双子星 600K 直通与远程控制 | 负责模型层算力调度、双池余量透传、`/compact` 统一桥接与 `/dsh-host` 远程运维后端 |
+| **[dsh-compact-preview-bslab](https://github.com/bslab-cn/dsh-compact-preview-bslab)** | 上下文压缩、预览、侧栏置顶与办公文档直开全家桶 | 底栏按钮并排零冲突；共享 `/md` 长文阅读入口；将 `/compact` 桥接交由本插件统一维护 |
+| **[dsh-image-video-canvas-bslab](https://github.com/bslab-cn/dsh-image-video-canvas-bslab)** | 五通道多引擎 AI 生图与视频无限画布 | 共用本机 `BrowserOS neo` 通道习惯，形成“文稿/代码推理省额度 + 视觉/视频无限画布创作”全能工作台 |
 | **DSH Go 手机端** | 移动端远程连接与随身协作 | 直接消费本插件透传的双池余量与倒计时绘制同款双环，并直连 `/api/dsh-go-effort/host-ops` 与 `/outsource` 实现手机端双池切换与远程排队重启 |
 
 ## License

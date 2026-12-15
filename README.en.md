@@ -27,7 +27,7 @@
 dsh plugin add dsh-quota-gemini-bslab
 
 # Or install directly from GitHub
-dsh plugin add github:dawangjiaowolaixunshan-dot/dsh-quota-gemini-bslab
+dsh plugin add github:bslab-cn/dsh-quota-gemini-bslab
 ```
 
 ---
