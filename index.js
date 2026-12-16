@@ -876,6 +876,32 @@ export function apply(ctx, entryConfig = {}) {
       input: { hint: "[status | reload | restart wait | restart force | cancel]" },
       handler: (invocation) => hostOps.handleSlashCommand(invocation)
     });
+
+    // Freefall remote screen RPC command (works over remote-relay LAN/P2P/5G, SSH, and local)
+    const sharedFreefallScreen = globalThis.__DSH_GO_EFFORT_FREEFALL_SCREEN_CTRL__
+      || (globalThis.__DSH_GO_EFFORT_FREEFALL_SCREEN_CTRL__ = createFreefallScreenController({ writeLog }));
+    safeRegister({
+      name: "freefall-screen",
+      description: "DSH Go 远程电脑副屏实时监看与触控回传通道（内部调用）",
+      input: { hint: "<json>" },
+      handler: async (invocation) => {
+        const raw = String(invocation?.rawInput ?? invocation?.input ?? "").trim();
+        let payload = { action: "status" };
+        if (raw) {
+          try {
+            payload = JSON.parse(raw);
+          } catch {
+            return { kind: "error", text: JSON.stringify({ ok: false, error: "invalid json payload" }) };
+          }
+        }
+        try {
+          const out = await sharedFreefallScreen.callWorker(payload);
+          return { kind: out?.ok ? "success" : "error", text: JSON.stringify(out) };
+        } catch (err) {
+          return { kind: "error", text: JSON.stringify({ ok: false, error: String(err?.message || err) }) };
+        }
+      }
+    });
     registeredCmds.push("/dsh-host");
 
     writeLog("commands registered", { registeredCmds, hasNativeCompact: hasCompact });
@@ -927,7 +953,8 @@ export function apply(ctx, entryConfig = {}) {
       }
       if (!globalThis.__DSH_GO_EFFORT_FREEFALL_SCREEN_ROUTE__) {
         globalThis.__DSH_GO_EFFORT_FREEFALL_SCREEN_ROUTE__ = true;
-        const freefallScreen = createFreefallScreenController({ writeLog });
+        const freefallScreen = globalThis.__DSH_GO_EFFORT_FREEFALL_SCREEN_CTRL__
+          || (globalThis.__DSH_GO_EFFORT_FREEFALL_SCREEN_CTRL__ = createFreefallScreenController({ writeLog }));
         const disposeFreefallScreen = webServer.register({
           kind: "exact",
           path: FREEFALL_SCREEN_API_PATH,
@@ -944,6 +971,9 @@ export function apply(ctx, entryConfig = {}) {
             else disposeFreefallScreen?.dispose?.();
           } catch {}
           freefallScreen.dispose();
+          if (globalThis.__DSH_GO_EFFORT_FREEFALL_SCREEN_CTRL__ === freefallScreen) {
+            globalThis.__DSH_GO_EFFORT_FREEFALL_SCREEN_CTRL__ = null;
+          }
         });
       }
       if (!globalThis.__DSH_GO_EFFORT_MODE_ROUTE__) {
