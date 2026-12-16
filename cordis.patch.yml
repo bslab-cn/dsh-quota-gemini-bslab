@@ -1,7 +1,7 @@
 # dsh-go-effort bundle patch
 - insert:
     - id: dsh-go-effort
-      name: "dsh-go-effort"
+      name: "dsh-quota-gemini-bslab"
       config:
         enabled: true
         providerId: "00-effort-direct"

@@ -1,11 +1,11 @@
 window.__ModuleLoader__.load({
-  id: "dsh-go-effort",
+  id: "dsh-quota-gemini-bslab",
   factory: (require) => {
     var module = { exports: {} };
     var exports = module.exports;
     Object.defineProperty(exports, Symbol.toStringTag, { value: "Module" });
 
-    const name = "dsh-go-effort";
+    const name = "dsh-quota-gemini-bslab";
     const inject = ["slots"];
 
     const API_PATH = "/api/dsh-go-effort/outsource";
