@@ -5,16 +5,33 @@ import path from "node:path";
 export const FREEFALL_SCREEN_API_PATH = "/api/dsh-go-effort/freefall-screen";
 
 const DEFAULT_FREEFALL_DIR = "/Users/leidai/Documents/computeruse/freefall";
-const WORKER_IDLE_MS = 20_000;
+const WORKER_IDLE_MS = 25_000;
 const REQUEST_TIMEOUT_MS = 10_000;
 
+export const VALID_FREEFALL_MODES = new Set(["dry-run", "background", "drive"]);
+
+export function normalizeFreefallMode(rawMode) {
+  const s = String(rawMode || "").trim().toLowerCase();
+  if (s === "dry_run" || s === "dry-run") return "dry-run";
+  if (s === "background") return "background";
+  if (s === "live" || s === "drive") return "drive";
+  return null;
+}
+
 /**
- * Long-lived lightweight Python helper script using Freefall's native
- * ScreenCaptureKit backend + Brain Unix socket bridge. Stays warm while
- * the phone is actively viewing, and auto-exits after idle to keep 0% idle cost.
+ * Long-lived lightweight Python helper using:
+ * - Freefall's native ScreenCaptureKit backend (fast frame grab)
+ * - Fast 48x27 frame fingerprint deduplication (zero-bandwidth idle frames)
+ * - 4:4:4 (subsampling=0) sharp still-frame upgrade for crisp text/code
+ * - Native macOS Quartz multi-display global coordinate input (click / double / right /
+ *   scroll / Unicode type without touching clipboard / hotkey combos) with cursor restore
+ * - Freefall Brain Unix socket bridge for AI task dispatch, status & emergency stop.
  */
 const HELPER_SCRIPT = String.raw`
-import asyncio, base64, io, json, os, sys, time
+import asyncio, base64, hashlib, io, json, os, sys, time
+import Quartz
+from PIL import Image
+from freefall.act.keys import KEY_CODES, MODIFIERS, flags_for, parse_combo
 from freefall.capture.backends import make_backend
 from freefall.capture.displays import list_displays
 from freefall.mcp import Bridge
@@ -50,87 +67,263 @@ def serialize_displays(displays):
         })
     return out
 
+def compute_frame_hash(img: Image.Image) -> str:
+    thumb = img.convert("L").resize((48, 27), Image.Resampling.NEAREST)
+    return hashlib.blake2b(thumb.tobytes(), digest_size=8).hexdigest()
+
+def get_cursor_pos():
+    ev = Quartz.CGEventCreate(None)
+    if ev is None:
+        return None
+    pt = Quartz.CGEventGetLocation(ev)
+    return (float(pt.x), float(pt.y))
+
+def move_cursor(x: float, y: float):
+    ev = Quartz.CGEventCreateMouseEvent(None, Quartz.kCGEventMouseMoved, (x, y), Quartz.kCGMouseButtonLeft)
+    if ev is not None:
+        Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev)
+
+def quartz_click(x: float, y: float, *, right_click: bool = False, double_tap: bool = False, restore_cursor: bool = True):
+    prev = get_cursor_pos() if restore_cursor else None
+    pt = (float(x), float(y))
+    move_cursor(pt[0], pt[1])
+    time.sleep(0.008)
+    if right_click:
+        down = Quartz.CGEventCreateMouseEvent(None, Quartz.kCGEventRightMouseDown, pt, Quartz.kCGMouseButtonRight)
+        up = Quartz.CGEventCreateMouseEvent(None, Quartz.kCGEventRightMouseUp, pt, Quartz.kCGMouseButtonRight)
+        Quartz.CGEventPost(Quartz.kCGHIDEventTap, down)
+        time.sleep(0.012)
+        Quartz.CGEventPost(Quartz.kCGHIDEventTap, up)
+    else:
+        clicks = 2 if double_tap else 1
+        for n in range(1, clicks + 1):
+            down = Quartz.CGEventCreateMouseEvent(None, Quartz.kCGEventLeftMouseDown, pt, Quartz.kCGMouseButtonLeft)
+            up = Quartz.CGEventCreateMouseEvent(None, Quartz.kCGEventLeftMouseUp, pt, Quartz.kCGMouseButtonLeft)
+            Quartz.CGEventSetIntegerValueField(down, Quartz.kCGMouseEventClickState, n)
+            Quartz.CGEventSetIntegerValueField(up, Quartz.kCGMouseEventClickState, n)
+            Quartz.CGEventPost(Quartz.kCGHIDEventTap, down)
+            time.sleep(0.012)
+            Quartz.CGEventPost(Quartz.kCGHIDEventTap, up)
+            if n < clicks:
+                time.sleep(0.03)
+    if prev is not None:
+        time.sleep(0.015)
+        move_cursor(prev[0], prev[1])
+
+def quartz_scroll(x: float, y: float, dx: int, dy: int, *, restore_cursor: bool = True):
+    prev = get_cursor_pos() if restore_cursor else None
+    move_cursor(float(x), float(y))
+    time.sleep(0.006)
+    ev = Quartz.CGEventCreateScrollWheelEvent(None, Quartz.kCGScrollEventUnitPixel, 2, int(dy), int(dx))
+    if ev is not None:
+        Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev)
+    if prev is not None:
+        time.sleep(0.015)
+        move_cursor(prev[0], prev[1])
+
+def quartz_press_combo(combo: str):
+    keys = parse_combo(combo)
+    if not keys:
+        raise ValueError(f"unsupported key combo: {combo}")
+    mods = [k for k in keys if k in MODIFIERS]
+    non_mods = [k for k in keys if k not in MODIFIERS]
+    flags = flags_for(mods)
+    targets = non_mods if non_mods else mods
+    for k in targets:
+        code = KEY_CODES[k]
+        down = Quartz.CGEventCreateKeyboardEvent(None, code, True)
+        up = Quartz.CGEventCreateKeyboardEvent(None, code, False)
+        if flags:
+            Quartz.CGEventSetFlags(down, flags)
+            Quartz.CGEventSetFlags(up, flags)
+        Quartz.CGEventPost(Quartz.kCGHIDEventTap, down)
+        time.sleep(0.01)
+        Quartz.CGEventPost(Quartz.kCGHIDEventTap, up)
+        time.sleep(0.01)
+
+def quartz_type_unicode(text: str, *, submit: bool = False):
+    # Inject Unicode directly via Quartz without ever touching the user's clipboard.
+    chunk_size = 16
+    for i in range(0, len(text), chunk_size):
+        chunk = text[i:i + chunk_size]
+        down = Quartz.CGEventCreateKeyboardEvent(None, 0, True)
+        up = Quartz.CGEventCreateKeyboardEvent(None, 0, False)
+        Quartz.CGEventKeyboardSetUnicodeString(down, len(chunk), chunk)
+        Quartz.CGEventKeyboardSetUnicodeString(up, len(chunk), chunk)
+        Quartz.CGEventPost(Quartz.kCGHIDEventTap, down)
+        Quartz.CGEventPost(Quartz.kCGHIDEventTap, up)
+        time.sleep(0.008)
+    if submit:
+        time.sleep(0.015)
+        quartz_press_combo("return")
+
+def normalize_mode(raw_mode: str):
+    s = str(raw_mode or "").strip().lower()
+    if s in ("dry_run", "dry-run"):
+        return "dry-run"
+    if s == "background":
+        return "background"
+    if s in ("live", "drive"):
+        return "drive"
+    return None
+
+def extract_active_tasks(tasks):
+    if not isinstance(tasks, list):
+        return []
+    out = []
+    for t in tasks:
+        if not isinstance(t, dict):
+            continue
+        status = str(t.get("status") or t.get("state") or "").lower()
+        if status in ("running", "active", "queued", "in_progress", "pending"):
+            out.append({
+                "id": t.get("id"),
+                "status": status,
+                "text": str(t.get("text") or t.get("title") or "")[:80],
+            })
+    return out
+
 async def handle(req):
     action = req.get("action")
     if action == "status":
         chosen, displays = pick_display_obj(req.get("displayId"))
         brain_ok = False
-        mode = None
+        tasks = []
         try:
             tasks = await bridge.call("tasks")
             brain_ok = True
         except Exception:
             tasks = []
+        active = extract_active_tasks(tasks)
         return {
             "ok": True,
+            "sleeping": len(displays) == 0,
             "brainRunning": brain_ok,
             "defaultDisplayId": int(chosen.display_id) if chosen else None,
             "displays": serialize_displays(displays),
             "tasksCount": len(tasks) if isinstance(tasks, list) else 0,
-            "mode": mode,
+            "activeTasks": active,
         }
 
     if action == "frame":
         t0 = time.monotonic()
         display_id = req.get("displayId")
         max_edge = max(360, min(1920, int(req.get("maxEdge") or 1080)))
-        quality = max(35, min(92, int(req.get("quality") or 72)))
+        quality = max(35, min(92, int(req.get("quality") or 74)))
+        last_hash = str(req.get("lastHash") or "").strip()
+        was_sharp = bool(req.get("wasSharp", False))
+        allow_sharpen = bool(req.get("sharpenOnIdle", True))
+
         chosen, displays = pick_display_obj(display_id)
         if chosen is None:
-            return {"ok": False, "error": "no active display"}
+            return {
+                "ok": True,
+                "sleeping": True,
+                "unchanged": True,
+                "frameMs": int((time.monotonic() - t0) * 1000),
+            }
+
         img = backend.grab(chosen, max_edge)
+        frame_hash = compute_frame_hash(img)
+
+        # Idle zero-bandwidth fast path: if frame unchanged and already sharp, send ~80 bytes only.
+        if last_hash and frame_hash == last_hash:
+            if was_sharp or not allow_sharpen:
+                return {
+                    "ok": True,
+                    "unchanged": True,
+                    "sharp": was_sharp,
+                    "frameHash": frame_hash,
+                    "displayId": int(chosen.display_id),
+                    "width": int(chosen.width_pt),
+                    "height": int(chosen.height_pt),
+                    "originX": int(chosen.x),
+                    "originY": int(chosen.y),
+                    "frameMs": int((time.monotonic() - t0) * 1000),
+                }
+            # First idle tick: send a 4:4:4 (subsampling=0) crisp still frame so text/code is razor sharp.
+            sharp_edge = min(1920, max(max_edge, 1440))
+            sharp_img = backend.grab(chosen, sharp_edge) if sharp_edge > max_edge else img
+            buf = io.BytesIO()
+            sharp_img.convert("RGB").save(buf, format="JPEG", quality=90, subsampling=0, optimize=False)
+            raw_bytes = buf.getvalue()
+            return {
+                "ok": True,
+                "unchanged": False,
+                "sharp": True,
+                "frameHash": frame_hash,
+                "displayId": int(chosen.display_id),
+                "width": int(chosen.width_pt),
+                "height": int(chosen.height_pt),
+                "originX": int(chosen.x),
+                "originY": int(chosen.y),
+                "frameMs": int((time.monotonic() - t0) * 1000),
+                "jpegBytes": len(raw_bytes),
+                "jpegBase64": base64.b64encode(raw_bytes).decode("ascii"),
+            }
+
         buf = io.BytesIO()
         img.convert("RGB").save(buf, format="JPEG", quality=quality, optimize=False)
-        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        raw_bytes = buf.getvalue()
         return {
             "ok": True,
+            "unchanged": False,
+            "sharp": False,
+            "frameHash": frame_hash,
             "displayId": int(chosen.display_id),
             "width": int(chosen.width_pt),
             "height": int(chosen.height_pt),
             "originX": int(chosen.x),
             "originY": int(chosen.y),
-            "frameMs": elapsed_ms,
-            "jpegBase64": base64.b64encode(buf.getvalue()).decode("ascii"),
+            "frameMs": int((time.monotonic() - t0) * 1000),
+            "jpegBytes": len(raw_bytes),
+            "jpegBase64": base64.b64encode(raw_bytes).decode("ascii"),
         }
 
     if action == "tap":
-        x = int(round(float(req["x"])))
-        y = int(round(float(req["y"])))
-        if req.get("rightClick"):
-            cmd = f"right_click {x} {y}"
-        elif req.get("doubleTap"):
-            cmd = f"double_click {x} {y}"
-        else:
-            cmd = f"click {x} {y}"
-        res = await bridge.call("act", lines=[cmd])
-        return {"ok": True, "command": cmd, "result": res}
+        x = float(req["x"])
+        y = float(req["y"])
+        right_click = bool(req.get("rightClick", False))
+        double_tap = bool(req.get("doubleTap", False))
+        restore = bool(req.get("restoreCursor", True))
+        quartz_click(x, y, right_click=right_click, double_tap=double_tap, restore_cursor=restore)
+        kind = "right_click" if right_click else ("double_click" if double_tap else "click")
+        return {"ok": True, "command": f"{kind} {int(round(x))} {int(round(y))}", "restoredCursor": restore}
+
+    if action == "scroll":
+        x = float(req["x"])
+        y = float(req["y"])
+        dx = max(-2000, min(2000, int(round(float(req.get("dx") or 0)))))
+        dy = max(-2000, min(2000, int(round(float(req.get("dy") or 0)))))
+        restore = bool(req.get("restoreCursor", True))
+        quartz_scroll(x, y, dx, dy, restore_cursor=restore)
+        return {"ok": True, "dx": dx, "dy": dy, "restoredCursor": restore}
 
     if action == "type":
         text = str(req.get("text") or "")
         if not text:
             return {"ok": False, "error": "empty text"}
-        escaped = json.dumps(text, ensure_ascii=False)
-        lines = [f"type {escaped}"]
-        if req.get("submit"):
-            lines.append("press return")
-        res = await bridge.call("act", lines=lines)
-        return {"ok": True, "result": res}
+        if len(text) > 2000:
+            return {"ok": False, "error": "text too long (max 2000 chars)"}
+        submit = bool(req.get("submit", False))
+        quartz_type_unicode(text, submit=submit)
+        return {"ok": True, "chars": len(text), "submitted": submit}
 
     if action == "key":
         key = str(req.get("key") or "").strip()
         if not key or len(key) > 32:
             return {"ok": False, "error": "invalid key"}
-        res = await bridge.call("act", lines=[f"press {key}"])
-        return {"ok": True, "result": res}
+        quartz_press_combo(key)
+        return {"ok": True, "key": key}
 
     if action == "stop":
         res = await bridge.call("stop")
         return {"ok": True, "result": res}
 
     if action == "set_mode":
-        mode = str(req.get("mode") or "").strip()
-        if mode not in ("dry_run", "background", "live"):
-            return {"ok": False, "error": "invalid mode"}
+        mode = normalize_mode(req.get("mode"))
+        if not mode:
+            return {"ok": False, "error": "invalid mode (expected dry-run, background, or drive)"}
         res = await bridge.call("set_mode", mode=mode)
         return {"ok": True, "mode": mode, "result": res}
 
@@ -138,8 +331,9 @@ async def handle(req):
         text = str(req.get("text") or "").strip()
         if not text:
             return {"ok": False, "error": "empty task text"}
-        res = await bridge.call("run_task", text=text)
-        return {"ok": True, "result": res}
+        mode = normalize_mode(req.get("mode")) or "background"
+        res = await bridge.call("run_task", text=text, mode=mode)
+        return {"ok": True, "mode": mode, "result": res}
 
     return {"ok": False, "error": f"unknown action: {action}"}
 
@@ -325,8 +519,19 @@ export function createFreefallScreenController({
         const displayId = displayParam ? Number(displayParam) : undefined;
         if (action === "frame") {
           const maxEdge = Number(url.searchParams.get("maxEdge") || 1080);
-          const quality = Number(url.searchParams.get("quality") || 72);
-          const result = await callWorker({ action: "frame", displayId, maxEdge, quality });
+          const quality = Number(url.searchParams.get("quality") || 74);
+          const lastHash = url.searchParams.get("lastHash") || "";
+          const wasSharp = url.searchParams.get("wasSharp") === "1";
+          const result = await callWorker({ action: "frame", displayId, maxEdge, quality, lastHash, wasSharp });
+          if (result?.unchanged) {
+            res.writeHead(304, {
+              "Cache-Control": "no-store",
+              "X-Frame-Hash": String(result.frameHash || ""),
+              "X-Frame-Ms": String(result.frameMs ?? 0),
+            });
+            res.end();
+            return;
+          }
           if (!result?.ok || !result.jpegBase64) {
             return sendJson(res, 502, { ok: false, error: result?.error || "capture failed" });
           }
@@ -341,6 +546,8 @@ export function createFreefallScreenController({
             "X-Screen-Origin-X": String(result.originX ?? 0),
             "X-Screen-Origin-Y": String(result.originY ?? 0),
             "X-Frame-Ms": String(result.frameMs ?? 0),
+            "X-Frame-Hash": String(result.frameHash || ""),
+            "X-Frame-Sharp": result.sharp ? "1" : "0",
           });
           res.end(jpeg);
           return;
