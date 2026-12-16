@@ -59,6 +59,10 @@ import {
   HOST_RELOAD_STREAM_PATH,
   createHostOpsController
 } from "./host-ops.js";
+import {
+  FREEFALL_SCREEN_API_PATH,
+  createFreefallScreenController
+} from "./freefall-screen.js";
 import { registerGoEffortDshGoNative } from "./dsh-go-native.js";
 
 export const EFFORT_MODE_API_PATH = "/api/dsh-go-effort/effort-mode";
@@ -919,6 +923,27 @@ export function apply(ctx, entryConfig = {}) {
             else disposeHostReloadStream?.dispose?.();
           } catch {}
           hostOps.dispose();
+        });
+      }
+      if (!globalThis.__DSH_GO_EFFORT_FREEFALL_SCREEN_ROUTE__) {
+        globalThis.__DSH_GO_EFFORT_FREEFALL_SCREEN_ROUTE__ = true;
+        const freefallScreen = createFreefallScreenController({ writeLog });
+        const disposeFreefallScreen = webServer.register({
+          kind: "exact",
+          path: FREEFALL_SCREEN_API_PATH,
+          handler: guardDshRouteHandler(connection, (req, res) => void freefallScreen.handleHttpRequest(req, res))
+        });
+        writeLog("freefall-screen HTTP route mounted with DSH connection admission gate", {
+          path: FREEFALL_SCREEN_API_PATH,
+          port: webServer.port ?? null
+        });
+        sub.effect?.(() => () => {
+          globalThis.__DSH_GO_EFFORT_FREEFALL_SCREEN_ROUTE__ = false;
+          try {
+            if (typeof disposeFreefallScreen === "function") disposeFreefallScreen();
+            else disposeFreefallScreen?.dispose?.();
+          } catch {}
+          freefallScreen.dispose();
         });
       }
       if (!globalThis.__DSH_GO_EFFORT_MODE_ROUTE__) {
