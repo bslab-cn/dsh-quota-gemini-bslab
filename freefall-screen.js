@@ -207,6 +207,140 @@ def quartz_scroll(x: float, y: float, dx: int, dy: int, *, restore_cursor: bool 
         time.sleep(0.015)
         move_cursor(prev[0], prev[1])
 
+def quartz_move_relative(dx: float, dy: float, bounds=None):
+    pos = get_cursor_pos() or (0.0, 0.0)
+    nx = pos[0] + float(dx)
+    ny = pos[1] + float(dy)
+    if bounds:
+        bx, by, bw, bh = bounds
+        nx = max(bx, min(bx + bw - 1, nx))
+        ny = max(by, min(by + bh - 1, ny))
+    move_cursor(nx, ny)
+    return (int(round(nx)), int(round(ny)))
+
+def quartz_drag(x1: float, y1: float, x2: float, y2: float, *, restore_cursor: bool = False):
+    prev = get_cursor_pos() if restore_cursor else None
+    p1 = (float(x1), float(y1))
+    p2 = (float(x2), float(y2))
+    move_cursor(p1[0], p1[1])
+    time.sleep(0.01)
+    down = Quartz.CGEventCreateMouseEvent(None, Quartz.kCGEventLeftMouseDown, p1, Quartz.kCGMouseButtonLeft)
+    Quartz.CGEventPost(Quartz.kCGHIDEventTap, down)
+    steps = 8
+    for i in range(1, steps + 1):
+        t = i / steps
+        pt = (p1[0] + (p2[0] - p1[0]) * t, p1[1] + (p2[1] - p1[1]) * t)
+        drag = Quartz.CGEventCreateMouseEvent(None, Quartz.kCGEventLeftMouseDragged, pt, Quartz.kCGMouseButtonLeft)
+        Quartz.CGEventPost(Quartz.kCGHIDEventTap, drag)
+        time.sleep(0.012)
+    up = Quartz.CGEventCreateMouseEvent(None, Quartz.kCGEventLeftMouseUp, p2, Quartz.kCGMouseButtonLeft)
+    Quartz.CGEventPost(Quartz.kCGHIDEventTap, up)
+    if prev is not None:
+        time.sleep(0.015)
+        move_cursor(prev[0], prev[1])
+
+def list_visible_windows():
+    opts = Quartz.kCGWindowListOptionOnScreenOnly | Quartz.kCGWindowListExcludeDesktopElements
+    raw = Quartz.CGWindowListCopyWindowInfo(opts, Quartz.kCGNullWindowID) or []
+    out = []
+    seen = set()
+    for w in raw:
+        layer = int(w.get("kCGWindowLayer") or 0)
+        if layer != 0:
+            continue
+        owner = str(w.get("kCGWindowOwnerName") or "").strip()
+        if not owner or owner in ("Window Server", "Dock", "Control Center", "Notification Center"):
+            continue
+        bounds = w.get("kCGWindowBounds") or {}
+        bw = int(round(float(bounds.get("Width") or 0)))
+        bh = int(round(float(bounds.get("Height") or 0)))
+        if bw < 80 or bh < 60:
+            continue
+        pid = int(w.get("kCGWindowOwnerPID") or 0)
+        title = str(w.get("kCGWindowName") or "").strip()
+        key = (pid, title or owner)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append({
+            "pid": pid,
+            "appName": owner,
+            "title": title[:80],
+            "x": int(round(float(bounds.get("X") or 0))),
+            "y": int(round(float(bounds.get("Y") or 0))),
+            "width": bw,
+            "height": bh,
+        })
+        if len(out) >= 24:
+            break
+    return out
+
+def focus_window_app(pid=None, app_name=None):
+    from AppKit import NSRunningApplication, NSApplicationActivateIgnoringOtherApps, NSWorkspace
+    target = None
+    if pid:
+        target = NSRunningApplication.runningApplicationWithProcessIdentifier_(int(pid))
+    if target is None and app_name:
+        q = str(app_name).strip().lower()
+        for app in NSWorkspace.sharedWorkspace().runningApplications():
+            name = str(app.localizedName() or "").strip().lower()
+            if name == q or q in name:
+                target = app
+                break
+    if target is None:
+        return False, f"未找到正在运行的应用：{app_name or pid}"
+    ok = bool(target.activateWithOptions_(NSApplicationActivateIgnoringOtherApps))
+    return ok, str(target.localizedName() or app_name or pid)
+
+def paste_image_to_clipboard(b64_data: str, *, auto_paste: bool = True):
+    from AppKit import NSPasteboard, NSImage
+    from Foundation import NSData
+    raw = base64.b64decode(b64_data)
+    if not raw or len(raw) > 8 * 1024 * 1024:
+        raise ValueError("image payload empty or exceeds 8MB limit")
+    ns_data = NSData.dataWithBytes_length_(raw, len(raw))
+    img = NSImage.alloc().initWithData_(ns_data)
+    if img is None:
+        raise ValueError("invalid image bytes")
+    pb = NSPasteboard.generalPasteboard()
+    pb.clearContents()
+    pb.writeObjects_([img])
+    if auto_paste:
+        time.sleep(0.06)
+        quartz_press_combo("cmd+v")
+    return len(raw)
+
+def read_recent_history(limit: int = 4):
+    hist_path = os.path.expanduser("~/Library/Application Support/Freefall/history.json")
+    try:
+        if not os.path.exists(hist_path):
+            return []
+        with open(hist_path, "r", encoding="utf-8") as f:
+            items = json.load(f)
+        if not isinstance(items, list):
+            return []
+        out = []
+        for item in items[:limit]:
+            if not isinstance(item, dict):
+                continue
+            steps = item.get("steps") if isinstance(item.get("steps"), list) else []
+            last_step = steps[-1] if steps and isinstance(steps[-1], dict) else {}
+            notes = item.get("notes") if isinstance(item.get("notes"), list) else []
+            out.append({
+                "id": str(item.get("id") or ""),
+                "title": str(item.get("title") or "")[:80],
+                "state": str(item.get("state") or ""),
+                "mode": str(item.get("mode") or ""),
+                "notes": [str(n)[:120] for n in notes[:2]],
+                "stepsCount": len(steps),
+                "lastStepText": str(last_step.get("text") or "")[:80],
+                "lastStepLine": str(last_step.get("line") or "")[:80],
+                "lastStepStatus": str(last_step.get("status") or ""),
+            })
+        return out
+    except Exception:
+        return []
+
 def quartz_press_combo(combo: str):
     keys = parse_combo(combo)
     if not keys:
@@ -331,6 +465,7 @@ async def handle(req):
             "displays": serialize_displays(displays),
             "tasksCount": len(tasks) if isinstance(tasks, list) else 0,
             "activeTasks": active,
+            "recentTasks": read_recent_history(4),
         }
 
     if action == "frame":
@@ -444,6 +579,54 @@ async def handle(req):
         quartz_press_combo(key)
         return {"ok": True, "key": key}
 
+    if action == "move":
+        if "x" in req and "y" in req:
+            nx, ny = float(req["x"]), float(req["y"])
+            move_cursor(nx, ny)
+            return {"ok": True, "x": int(round(nx)), "y": int(round(ny))}
+        dx = float(req.get("dx") or 0)
+        dy = float(req.get("dy") or 0)
+        bounds = None
+        if req.get("bounds"):
+            b = req["bounds"]
+            bounds = (float(b.get("x", 0)), float(b.get("y", 0)), float(b.get("w", 1280)), float(b.get("h", 720)))
+        nx, ny = quartz_move_relative(dx, dy, bounds=bounds)
+        return {"ok": True, "x": nx, "y": ny}
+
+    if action == "click_current":
+        pos = get_cursor_pos()
+        if pos is None:
+            return {"ok": False, "error": "cannot read cursor position"}
+        right_click = bool(req.get("rightClick", False))
+        double_tap = bool(req.get("doubleTap", False))
+        quartz_click(pos[0], pos[1], right_click=right_click, double_tap=double_tap, restore_cursor=False)
+        return {"ok": True, "x": int(round(pos[0])), "y": int(round(pos[1]))}
+
+    if action == "drag":
+        x1 = float(req["fromX"])
+        y1 = float(req["fromY"])
+        x2 = float(req["toX"])
+        y2 = float(req["toY"])
+        quartz_drag(x1, y1, x2, y2, restore_cursor=False)
+        return {"ok": True, "from": [int(round(x1)), int(round(y1))], "to": [int(round(x2)), int(round(y2))]}
+
+    if action == "list_windows":
+        return {"ok": True, "windows": list_visible_windows()}
+
+    if action == "focus_window":
+        ok, name = focus_window_app(pid=req.get("pid"), app_name=req.get("appName"))
+        if not ok:
+            return {"ok": False, "error": name}
+        return {"ok": True, "appName": name}
+
+    if action == "paste_image":
+        b64 = str(req.get("imageBase64") or "").strip()
+        if not b64:
+            return {"ok": False, "error": "empty imageBase64"}
+        auto_paste = bool(req.get("autoPaste", True))
+        nbytes = paste_image_to_clipboard(b64, auto_paste=auto_paste)
+        return {"ok": True, "bytes": nbytes, "pasted": auto_paste}
+
     if action == "stop":
         res = await bridge_call("stop")
         return {"ok": True, "result": res}
@@ -463,6 +646,11 @@ async def handle(req):
         text = str(req.get("text") or "").strip()
         if not text:
             return {"ok": False, "error": "empty task text"}
+        fp = req.get("focusPoint")
+        if isinstance(fp, dict) and "x" in fp and "y" in fp:
+            rx = int(round(float(fp.get("relX", 0.5)) * 100))
+            ry = int(round(float(fp.get("relY", 0.5)) * 100))
+            text = f"{text}（用户已在屏幕画面中标出目标位置：坐标 ({int(fp['x'])}, {int(fp['y'])})，约在画面横向 {rx}%、纵向 {ry}% 处，请优先围绕该位置操作）"
         mode = normalize_mode(req.get("mode")) or "background"
         try:
             res = await bridge_call("run_task", text=text, mode=mode)
@@ -514,7 +702,7 @@ function sendJson(res, statusCode, payload) {
   res.end(body);
 }
 
-async function readJsonBody(req, maxBytes = 64 * 1024) {
+async function readJsonBody(req, maxBytes = 12 * 1024 * 1024) {
   const chunks = [];
   let total = 0;
   for await (const chunk of req) {
