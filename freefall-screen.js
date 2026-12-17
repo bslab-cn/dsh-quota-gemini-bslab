@@ -35,9 +35,95 @@ from freefall.act.keys import KEY_CODES, MODIFIERS, flags_for, parse_combo
 from freefall.capture.backends import make_backend
 from freefall.capture.displays import list_displays
 from freefall.mcp import Bridge
+from freefall.server import socket_path
 
 backend = make_backend()
-bridge = Bridge()
+_active_port = None
+_active_bridge = None
+
+def _candidate_ports():
+    ports = []
+    # Scan all existing Freefall control sockets first (e.g. control-8766.sock)
+    try:
+        sock_dir = os.path.dirname(socket_path(8765))
+        if os.path.isdir(sock_dir):
+            for name in sorted(os.listdir(sock_dir)):
+                if name.startswith("control-") and name.endswith(".sock"):
+                    num = name[len("control-"):-len(".sock")]
+                    if num.isdigit():
+                        p = int(num)
+                        if p not in ports:
+                            ports.append(p)
+    except Exception:
+        pass
+    for p in range(8765, 8771):
+        if p not in ports:
+            ports.append(p)
+    return ports
+
+async def _probe_live_socket(port: int):
+    sp = socket_path(port)
+    if not os.path.exists(sp):
+        return None
+    try:
+        reader, writer = await asyncio.wait_for(asyncio.open_unix_connection(sp, limit=16 << 20), timeout=0.8)
+    except Exception:
+        return None
+    try:
+        writer.write(json.dumps({"op": "status"}).encode() + b"\n")
+        await writer.drain()
+        raw = await asyncio.wait_for(reader.readline(), timeout=1.0)
+        if not raw:
+            return None
+        resp = json.loads(raw)
+        if isinstance(resp, dict) and isinstance(resp.get("value"), dict):
+            return resp["value"]
+    except Exception:
+        return None
+    finally:
+        try:
+            writer.close()
+        except Exception:
+            pass
+    return None
+
+async def discover_bridge(force: bool = False):
+    global _active_port, _active_bridge
+    if not force and _active_port is not None:
+        st = await _probe_live_socket(_active_port)
+        if st is not None and not st.get("local", True):
+            os.environ["FREEFALL_PORT"] = str(_active_port)
+            if _active_bridge is None:
+                _active_bridge = Bridge()
+            return _active_bridge, _active_port
+    fallback = None
+    for port in _candidate_ports():
+        st = await _probe_live_socket(port)
+        if st is None:
+            continue
+        if not st.get("local", True):
+            _active_port = port
+            os.environ["FREEFALL_PORT"] = str(port)
+            _active_bridge = Bridge()
+            return _active_bridge, port
+        if fallback is None:
+            fallback = port
+    chosen = fallback if fallback is not None else 8765
+    _active_port = chosen
+    os.environ["FREEFALL_PORT"] = str(chosen)
+    _active_bridge = Bridge()
+    return _active_bridge, chosen
+
+async def bridge_call(op: str, **kwargs):
+    br, port = await discover_bridge(force=False)
+    os.environ["FREEFALL_PORT"] = str(port)
+    try:
+        return await br.call(op, **kwargs)
+    except Exception:
+        # Re-discover once in case Freefall.app restarted on another port (e.g. 8766)
+        br2, port2 = await discover_bridge(force=True)
+        os.environ["FREEFALL_PORT"] = str(port2)
+        return await br2.call(op, **kwargs)
 
 def pick_display_obj(display_id):
     displays = list_displays()
@@ -205,10 +291,12 @@ def friendly_mode_error(err_msg: str, target_mode: str = "", brain_status: dict 
         }
     return {"ok": False, "error": str(err_msg)}
 
-async def query_brain_status():
+async def query_brain_status(force_discover: bool = False):
     try:
-        st = await bridge.call("status")
+        br, port = await discover_bridge(force=force_discover)
+        st = await br.call("status")
         if isinstance(st, dict):
+            st["port"] = port
             return True, st
     except Exception:
         pass
@@ -218,16 +306,13 @@ async def handle(req):
     action = req.get("action")
     if action == "status":
         chosen, displays = pick_display_obj(req.get("displayId"))
-        brain_ok = False
+        brain_ok, brain_status = await query_brain_status(force_discover=True)
         tasks = []
-        brain_status = None
         try:
-            tasks = await bridge.call("tasks")
+            tasks = await bridge_call("tasks")
             brain_ok = True
         except Exception:
             tasks = []
-        if brain_ok:
-            _, brain_status = await query_brain_status()
         active = extract_active_tasks(tasks)
         current_mode = (brain_status or {}).get("mode") or "background"
         available_modes = (brain_status or {}).get("modes") or (["dry-run", "background"] if brain_ok else ["dry-run"])
@@ -237,6 +322,7 @@ async def handle(req):
             "ok": True,
             "sleeping": len(displays) == 0,
             "brainRunning": brain_ok,
+            "brainPort": (brain_status or {}).get("port"),
             "clientConnected": client_connected,
             "currentMode": current_mode,
             "availableModes": available_modes,
@@ -359,7 +445,7 @@ async def handle(req):
         return {"ok": True, "key": key}
 
     if action == "stop":
-        res = await bridge.call("stop")
+        res = await bridge_call("stop")
         return {"ok": True, "result": res}
 
     if action == "set_mode":
@@ -367,10 +453,10 @@ async def handle(req):
         if not mode:
             return {"ok": False, "error": "invalid mode (expected dry-run, background, or drive)"}
         try:
-            res = await bridge.call("set_mode", mode=mode)
+            res = await bridge_call("set_mode", mode=mode)
             return {"ok": True, "mode": mode, "result": res}
         except Exception as e:
-            _, st = await query_brain_status()
+            _, st = await query_brain_status(force_discover=True)
             return friendly_mode_error(str(e), mode, st)
 
     if action == "run_task":
@@ -379,10 +465,10 @@ async def handle(req):
             return {"ok": False, "error": "empty task text"}
         mode = normalize_mode(req.get("mode")) or "background"
         try:
-            res = await bridge.call("run_task", text=text, mode=mode)
+            res = await bridge_call("run_task", text=text, mode=mode)
             return {"ok": True, "mode": mode, "result": res}
         except Exception as e:
-            _, st = await query_brain_status()
+            _, st = await query_brain_status(force_discover=True)
             return friendly_mode_error(str(e), mode, st)
 
     return {"ok": False, "error": f"unknown action: {action}"}
