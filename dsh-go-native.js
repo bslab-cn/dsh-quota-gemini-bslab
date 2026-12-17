@@ -395,18 +395,25 @@ function buildQuotaPanelView(locale) {
 
 function formatDisplaySleepSummary(ds, locale) {
   if (!ds || typeof ds !== "object") {
-    return t(locale, "自动息屏已开（3分钟）", "Auto sleep ON (3m)");
+    return t(locale, "自动锁屏已开（3分钟·不断信号）", "Auto lock ON (3m)");
   }
+  const isLock = ds.mode !== "sleep";
   const mins = Math.max(0, Math.round((Number(ds.idleThresholdSec ?? 180) / 60) * 10) / 10);
   const modeStr = ds.enabled
-    ? t(locale, `自动息屏开(${mins}分)`, `Auto ON (${mins}m)`)
-    : t(locale, "自动息屏关", "Auto OFF");
+    ? isLock
+      ? t(locale, `自动锁屏开(${mins}分)`, `Auto lock ON (${mins}m)`)
+      : t(locale, `自动息屏开(${mins}分)`, `Auto sleep ON (${mins}m)`)
+    : isLock
+      ? t(locale, "自动锁屏关", "Auto lock OFF")
+      : t(locale, "自动息屏关", "Auto sleep OFF");
   if (typeof ds.displayCount === "number") {
     const screenStr =
       ds.displayCount >= 2
-        ? ds.anyAwake === false
-          ? t(locale, "双屏已息屏", "Dual asleep")
-          : t(locale, "双屏亮屏", "Dual awake")
+        ? ds.screenLocked
+          ? t(locale, "双屏已锁屏", "Dual locked")
+          : ds.anyAwake === false
+            ? t(locale, "双屏已息屏", "Dual asleep")
+            : t(locale, "双屏亮屏", "Dual awake")
         : t(locale, `${ds.displayCount}屏模式`, `${ds.displayCount} display`);
     return `${screenStr} · ${modeStr}`;
   }
@@ -524,7 +531,7 @@ function buildHostOpsPanelView(locale) {
           { label: t(locale, "宿主机", "Host"), value: { $: "data.hostName" } },
           { label: t(locale, "桌面端版本", "Version"), value: { $: "data.currentVersion" } },
           { label: t(locale, "运行中任务", "Active Tasks"), value: { $: "data.activeTasks" } },
-          { label: t(locale, "双屏息屏", "Display Sleep"), value: { $: "data.displaySleepStatus" } },
+          { label: t(locale, "双屏保护", "Display Guard"), value: { $: "data.displaySleepStatus" } },
           { label: t(locale, "重启续跑", "Auto Resume"), value: { $: "data.autoResumeStatus" } },
           { label: t(locale, "重启状态", "Restart"), value: { $: "data.restartStatus" } },
         ],
@@ -533,8 +540,8 @@ function buildHostOpsPanelView(locale) {
         type: "actions",
         items: [
           { label: t(locale, "刷新状态", "Refresh Status"), icon: "refresh", style: "primary", action: "host-refresh" },
-          { label: t(locale, "立即息屏", "Sleep Display"), icon: "moon", style: "plain", action: "host-sleep-display" },
-          { label: t(locale, "开关自动息屏", "Toggle Auto Sleep"), icon: "bolt", style: "plain", action: "host-toggle-auto-sleep" },
+          { label: t(locale, "立即锁屏", "Lock Screen"), icon: "moon", style: "plain", action: "host-sleep-display" },
+          { label: t(locale, "开关自动锁屏", "Toggle Auto Lock"), icon: "bolt", style: "plain", action: "host-toggle-auto-sleep" },
           { label: t(locale, "开关重启续跑", "Toggle Auto Resume"), icon: "refresh", style: "plain", action: "host-toggle-auto-resume" },
           { label: t(locale, "零打断刷界面", "Reload UI"), icon: "refresh", style: "plain", action: "host-reload" },
           { label: t(locale, "任务完后重启", "Restart on Idle"), icon: "clock", style: "plain", action: "host-restart-wait" },
@@ -1045,24 +1052,24 @@ export function registerGoEffortDshGoNative(
               actionKey: "host-sleep-display",
               requestId: event.requestId,
               cooldownMs: 2_000,
-              inFlightMessage: t(event.locale, "正在息屏，请稍候", "Sleeping display"),
-              cooldownMessage: t(event.locale, "已执行息屏，请勿重复连点", "Display sleep sent"),
+              inFlightMessage: t(event.locale, "正在锁屏，请稍候", "Locking screen"),
+              cooldownMessage: t(event.locale, "已执行锁屏，请勿重复连点", "Screen lock sent"),
               fn: async () => {
                 if (!hostOps || typeof hostOps.triggerDisplaySleep !== "function") {
-                  return { toast: clampToast(t(event.locale, "宿主机息屏控制器未就绪", "Display sleep unavailable")) };
+                  return { toast: clampToast(t(event.locale, "宿主机锁屏控制器未就绪", "Screen lock unavailable")) };
                 }
                 const res = await hostOps.triggerDisplaySleep({ reason: "dsh-go-manual", manual: true });
-                writeLog?.("dshGo native host-sleep-display", { ok: res?.ok });
+                writeLog?.("dshGo native host-sleep-display", { ok: res?.ok, mode: res?.mode });
                 return {
                   patch: {
                     displaySleepStatus: truncateText(formatDisplaySleepSummary(res?.displaySleep, event.locale), 64),
                     calloutTone: res?.ok ? "good" : "warn",
                     calloutText: truncateText(
-                      res?.message || t(event.locale, "已将电脑屏幕息屏（后台继续运行）", "Display put to sleep"),
+                      res?.message || t(event.locale, "已锁屏（不断显示器信号，后台继续运行）", "Screen locked"),
                       200,
                     ),
                   },
-                  toast: clampToast(res?.message || t(event.locale, "电脑屏幕已息屏", "Display asleep")),
+                  toast: clampToast(res?.message || t(event.locale, "电脑屏幕已锁屏", "Screen locked")),
                 };
               },
             }),
@@ -1089,8 +1096,8 @@ export function registerGoEffortDshGoNative(
                   },
                   toast: clampToast(
                     nextEnabled
-                      ? t(event.locale, "已开启双屏自动息屏(3分钟)", "Auto display sleep ON")
-                      : t(event.locale, "已关闭双屏自动息屏", "Auto display sleep OFF"),
+                      ? t(event.locale, "已开启双屏自动锁屏(3分钟·不断信号)", "Auto screen lock ON")
+                      : t(event.locale, "已关闭双屏自动锁屏", "Auto screen lock OFF"),
                   ),
                 };
               },

@@ -405,12 +405,13 @@ test("第7轮安全攻防：host-ops AppleScript注入防御、Origin:null 拒�
   }
 });
 
-test("dual-display auto-sleep triggers only when DSH Go active + >=2 displays awake + HID idle >= 180s, and supports manual toggle/sleep", async () => {
+test("dual-display auto-lock triggers only when DSH Go active + >=2 displays awake + unlocked + HID idle >= 180s, and supports manual toggle/lock", async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-display-sleep-"));
   const cfgPath = path.join(tmpDir, "display-sleep.json");
   let now = 1_000_000;
   let sleepCalls = 0;
-  let displayState = { ok: true, count: 2, anyAwake: true, displays: [{ id: 1, asleep: false }, { id: 3, asleep: false }] };
+  const calledModes = [];
+  let displayState = { ok: true, count: 2, anyAwake: true, screenLocked: false, displays: [{ id: 1, asleep: false }, { id: 3, asleep: false }] };
   let hidIdleSec = 60;
 
   const ctrl = createHostOpsController({
@@ -420,58 +421,75 @@ test("dual-display auto-sleep triggers only when DSH Go active + >=2 displays aw
     nowFn: () => now,
     probeDisplayStateFn: async () => displayState,
     probeHidIdleSecFn: async () => hidIdleSec,
-    sleepDisplaysFn: async () => {
+    sleepDisplaysFn: async (opts = {}) => {
       sleepCalls += 1;
-      return { ok: true, message: "ok" };
+      calledModes.push(opts.mode || "lock");
+      return { ok: true, mode: opts.mode || "lock", message: "ok" };
     }
   });
 
   try {
-    // 1. DSH Go inactive -> does not sleep
+    // 0. Default mode is "lock" (keep video signal alive so dock/Studio Display never drops)
+    assert.equal(ctrl.getDisplaySleepStatus().mode, "lock");
+
+    // 1. DSH Go inactive -> does not lock
     let res = await ctrl.evaluateAutoDisplaySleep();
     assert.equal(res.triggered, false);
     assert.equal(res.reason, "dsh_go_inactive");
 
-    // 2. DSH Go active, dual display, but user active at desk (< 180s) -> does not sleep
+    // 2. DSH Go active, dual display, but user active at desk (< 180s) -> does not lock
     ctrl.markDshGoSession(true, "test");
     res = await ctrl.evaluateAutoDisplaySleep();
     assert.equal(res.triggered, false);
     assert.equal(res.reason, "user_active_at_desk");
     assert.equal(sleepCalls, 0);
 
-    // 3. Single display even if idle >= 180s -> does not sleep
-    displayState = { ok: true, count: 1, anyAwake: true, displays: [{ id: 1, asleep: false }] };
+    // 3. Single display even if idle >= 180s -> does not lock
+    displayState = { ok: true, count: 1, anyAwake: true, screenLocked: false, displays: [{ id: 1, asleep: false }] };
     hidIdleSec = 240;
     res = await ctrl.evaluateAutoDisplaySleep();
     assert.equal(res.triggered, false);
     assert.equal(res.reason, "single_display");
     assert.equal(sleepCalls, 0);
 
-    // 4. Dual display awake + DSH Go active + idle >= 180s -> sleeps automatically
-    displayState = { ok: true, count: 2, anyAwake: true, displays: [{ id: 1, asleep: false }, { id: 3, asleep: false }] };
+    // 4. Dual display awake + unlocked + DSH Go active + idle >= 180s -> locks automatically without cutting display signal
+    displayState = { ok: true, count: 2, anyAwake: true, screenLocked: false, displays: [{ id: 1, asleep: false }, { id: 3, asleep: false }] };
     res = await ctrl.evaluateAutoDisplaySleep();
     assert.equal(res.triggered, true);
-    assert.equal(res.reason, "slept");
+    assert.equal(res.reason, "locked");
     assert.equal(sleepCalls, 1);
+    assert.equal(calledModes[0], "lock");
+    assert.equal(ctrl.getDisplaySleepStatus().screenLocked, true);
+    assert.equal(ctrl.getDisplaySleepStatus().anyAwake, true);
 
     // 5. Cooldown prevents immediate re-trigger
     res = await ctrl.evaluateAutoDisplaySleep();
     assert.equal(res.triggered, false);
     assert.equal(res.reason, "cooldown");
 
-    // 6. Toggle off persists to config file and blocks auto-sleep
+    // 5b. After cooldown, if screen is already locked, do not re-lock repeatedly
     now += 120_000;
+    displayState = { ok: true, count: 2, anyAwake: true, screenLocked: true, displays: [{ id: 1, asleep: false }, { id: 3, asleep: false }] };
+    res = await ctrl.evaluateAutoDisplaySleep();
+    assert.equal(res.triggered, false);
+    assert.equal(res.reason, "already_locked");
+    assert.equal(sleepCalls, 1);
+
+    // 6. Toggle off persists to config file and blocks auto-lock
     const toggleOff = ctrl.setAutoDisplaySleep(false);
     assert.equal(toggleOff.ok, true);
     assert.equal(toggleOff.displaySleep.enabled, false);
+    assert.equal(toggleOff.displaySleep.mode, "lock");
     res = await ctrl.evaluateAutoDisplaySleep();
     assert.equal(res.triggered, false);
     assert.equal(res.reason, "disabled");
 
-    // 7. Manual sleep still works immediately when auto-sleep is off
+    // 7. Manual lock still works immediately when auto-lock is off
     const manual = await ctrl.triggerDisplaySleep({ reason: "dsh-go-manual", manual: true });
     assert.equal(manual.ok, true);
+    assert.equal(manual.mode, "lock");
     assert.equal(sleepCalls, 2);
+    assert.equal(calledModes[1], "lock");
 
     // 8. Reload increments reloadSeq and ?ping=1 exposes it
     const r1 = ctrl.triggerUiReload("dsh-go-native");

@@ -25,6 +25,7 @@ const DEFAULT_RESUME_BOOT_DELAY_MS = 6_000;
 const DEFAULT_RESUME_RETRY_DELAYS_MS = [6_000, 12_000];
 const DEFAULT_DISPLAY_SLEEP_IDLE_SEC = 180;
 const DEFAULT_DISPLAY_SLEEP_MIN_DISPLAYS = 2;
+const DEFAULT_DISPLAY_SLEEP_MODE = "lock"; // "lock" (keep video signal alive, dock/Studio Display safe) | "sleep" (pmset displaysleepnow)
 const DEFAULT_DISPLAY_SLEEP_POLL_MS = 15_000;
 const DEFAULT_DISPLAY_SLEEP_COOLDOWN_MS = 60_000;
 const DEFAULT_DSH_GO_ACTIVITY_TTL_MS = 10 * 60_000;
@@ -482,11 +483,18 @@ function execFileText(file, args, timeoutMs = 4000) {
   });
 }
 
+export function normalizeDisplaySleepMode(rawMode) {
+  const s = String(rawMode ?? "").trim().toLowerCase();
+  if (s === "sleep" || s === "displaysleep" || s === "pmset") return "sleep";
+  return "lock";
+}
+
 export function loadDisplaySleepConfig(filePath = DEFAULT_DISPLAY_SLEEP_CONFIG_PATH) {
   const defaults = {
     enabled: true,
     idleThresholdSec: DEFAULT_DISPLAY_SLEEP_IDLE_SEC,
-    minDisplayCount: DEFAULT_DISPLAY_SLEEP_MIN_DISPLAYS
+    minDisplayCount: DEFAULT_DISPLAY_SLEEP_MIN_DISPLAYS,
+    mode: DEFAULT_DISPLAY_SLEEP_MODE
   };
   if (!filePath) return defaults;
   try {
@@ -497,7 +505,8 @@ export function loadDisplaySleepConfig(filePath = DEFAULT_DISPLAY_SLEEP_CONFIG_P
     return {
       enabled: raw?.enabled !== false,
       idleThresholdSec: Number.isFinite(idle) && idle >= 0 ? Math.round(idle) : defaults.idleThresholdSec,
-      minDisplayCount: Number.isFinite(minDisplays) && minDisplays >= 1 ? Math.round(minDisplays) : defaults.minDisplayCount
+      minDisplayCount: Number.isFinite(minDisplays) && minDisplays >= 1 ? Math.round(minDisplays) : defaults.minDisplayCount,
+      mode: raw?.mode ? normalizeDisplaySleepMode(raw.mode) : defaults.mode
     };
   } catch {
     return defaults;
@@ -516,6 +525,7 @@ export function saveDisplaySleepConfig(filePath = DEFAULT_DISPLAY_SLEEP_CONFIG_P
       minDisplayCount: Number.isFinite(Number(cfg.minDisplayCount))
         ? Math.max(1, Math.round(Number(cfg.minDisplayCount)))
         : DEFAULT_DISPLAY_SLEEP_MIN_DISPLAYS,
+      mode: normalizeDisplaySleepMode(cfg.mode || DEFAULT_DISPLAY_SLEEP_MODE),
       updatedAt: new Date().toISOString()
     };
     fs.writeFileSync(filePath, JSON.stringify(payload, null, 2) + "\n", "utf8");
@@ -527,9 +537,10 @@ export function saveDisplaySleepConfig(filePath = DEFAULT_DISPLAY_SLEEP_CONFIG_P
 
 export async function probeMacDisplayState() {
   if (process.platform !== "darwin") {
-    return { ok: false, count: 0, anyAwake: false, displays: [], error: "unsupported_platform" };
+    return { ok: false, count: 0, anyAwake: false, screenLocked: false, displays: [], error: "unsupported_platform" };
   }
   const jxa = [
+    'ObjC.import("Foundation");',
     'ObjC.import("AppKit");',
     'ObjC.import("CoreGraphics");',
     "const screens = $.NSScreen.screens;",
@@ -546,7 +557,15 @@ export async function probeMacDisplayState() {
     "    main: Boolean($.CGDisplayIsMain(did))",
     "  });",
     "}",
-    "JSON.stringify({ count: n, anyAwake: list.some(x => !x.asleep), displays: list });"
+    "let screenLocked = false;",
+    "try {",
+    "  const rawSession = $.CGSessionCopyCurrentDictionary();",
+    "  if (rawSession) {",
+    "    const sessionDict = ObjC.deepUnwrap(ObjC.castRefToObject(rawSession));",
+    "    screenLocked = Boolean(sessionDict && sessionDict.CGSSessionScreenIsLocked);",
+    "  }",
+    "} catch {}",
+    "JSON.stringify({ count: n, anyAwake: list.some(x => !x.asleep), screenLocked, displays: list });"
   ].join("\n");
   try {
     const out = await execFileText("/usr/bin/osascript", ["-l", "JavaScript", "-e", jxa], 4000);
@@ -554,9 +573,10 @@ export async function probeMacDisplayState() {
     const displays = Array.isArray(parsed?.displays) ? parsed.displays : [];
     const count = Number.isFinite(Number(parsed?.count)) ? Number(parsed.count) : displays.length;
     const anyAwake = typeof parsed?.anyAwake === "boolean" ? parsed.anyAwake : displays.some((d) => !d.asleep);
-    return { ok: true, count, anyAwake, displays };
+    const screenLocked = Boolean(parsed?.screenLocked);
+    return { ok: true, count, anyAwake, screenLocked, displays };
   } catch (err) {
-    return { ok: false, count: 0, anyAwake: false, displays: [], error: String(err?.message || err) };
+    return { ok: false, count: 0, anyAwake: false, screenLocked: false, displays: [], error: String(err?.message || err) };
   }
 }
 
@@ -573,15 +593,59 @@ export async function probeMacHidIdleSec() {
   }
 }
 
-export async function triggerMacDisplaySleepNow() {
+export async function triggerMacScreenLockNow() {
   if (process.platform !== "darwin") {
-    return { ok: false, message: "仅支持 macOS 宿主机息屏。" };
+    return { ok: false, mode: "lock", message: "仅支持 macOS 宿主机锁屏。" };
+  }
+  try {
+    await execFileText(
+      "/usr/bin/python3",
+      [
+        "-c",
+        'import ctypes; ctypes.CDLL("/System/Library/PrivateFrameworks/login.framework/Versions/Current/login").SACLockScreenImmediate()'
+      ],
+      4000
+    );
+    return {
+      ok: true,
+      mode: "lock",
+      message: "已锁屏（不断显示器视频信号，扩展坞与后台任务保持在线，回来敲键盘秒亮）。"
+    };
+  } catch (primaryErr) {
+    try {
+      await execFileText(
+        "/System/Library/CoreServices/Menu Extras/User.menu/Contents/Resources/CGSession",
+        ["-suspend"],
+        4000
+      );
+      return {
+        ok: true,
+        mode: "lock",
+        message: "已锁屏（不断显示器视频信号，扩展坞与后台任务保持在线，回来敲键盘秒亮）。"
+      };
+    } catch (fallbackErr) {
+      return {
+        ok: false,
+        mode: "lock",
+        message: `锁屏指令执行失败：${String(primaryErr?.message || primaryErr)} / ${String(fallbackErr?.message || fallbackErr)}`
+      };
+    }
+  }
+}
+
+export async function triggerMacDisplaySleepNow({ mode = DEFAULT_DISPLAY_SLEEP_MODE } = {}) {
+  const normalized = normalizeDisplaySleepMode(mode);
+  if (normalized === "lock") {
+    return triggerMacScreenLockNow();
+  }
+  if (process.platform !== "darwin") {
+    return { ok: false, mode: "sleep", message: "仅支持 macOS 宿主机息屏。" };
   }
   try {
     await execFileText("/usr/bin/pmset", ["displaysleepnow"], 4000);
-    return { ok: true, message: "已将电脑屏幕息屏（后台任务与网络继续运行）。" };
+    return { ok: true, mode: "sleep", message: "已将电脑屏幕息屏（后台任务与网络继续运行）。" };
   } catch (err) {
-    return { ok: false, message: `息屏指令执行失败：${String(err?.message || err)}` };
+    return { ok: false, mode: "sleep", message: `息屏指令执行失败：${String(err?.message || err)}` };
   }
 }
 
@@ -1257,6 +1321,7 @@ export function createHostOpsController({
   function getDisplaySleepStatus(now = nowFn()) {
     return {
       enabled: Boolean(displaySleepCfg.enabled),
+      mode: normalizeDisplaySleepMode(displaySleepCfg.mode),
       idleThresholdSec: displaySleepCfg.idleThresholdSec,
       minDisplayCount: displaySleepCfg.minDisplayCount,
       dshGoActive: isDshGoActive(now),
@@ -1266,21 +1331,24 @@ export function createHostOpsController({
       lastDisplaySleepReason,
       displayCount: lastDisplayProbe?.ok ? lastDisplayProbe.count : null,
       anyAwake: lastDisplayProbe?.ok ? lastDisplayProbe.anyAwake : null,
+      screenLocked: lastDisplayProbe?.ok ? Boolean(lastDisplayProbe.screenLocked) : null,
       displays: lastDisplayProbe?.ok ? lastDisplayProbe.displays : [],
       hidIdleSec: lastHidIdleSec !== null ? Math.round(lastHidIdleSec) : null
     };
   }
 
-  function setAutoDisplaySleep(enabled, { idleThresholdSec } = {}) {
+  function setAutoDisplaySleep(enabled, { idleThresholdSec, mode } = {}) {
     const nextEnabled = Boolean(enabled);
     const nextIdle =
       idleThresholdSec !== undefined && Number.isFinite(Number(idleThresholdSec)) && Number(idleThresholdSec) >= 0
         ? Math.round(Number(idleThresholdSec))
         : displaySleepCfg.idleThresholdSec;
+    const nextMode = mode !== undefined ? normalizeDisplaySleepMode(mode) : normalizeDisplaySleepMode(displaySleepCfg.mode);
     displaySleepCfg = {
       ...displaySleepCfg,
       enabled: nextEnabled,
-      idleThresholdSec: nextIdle
+      idleThresholdSec: nextIdle,
+      mode: nextMode
     };
     saveDisplaySleepConfig(displaySleepConfigPath, displaySleepCfg);
     writeLog("host-ops: display auto-sleep config updated", displaySleepCfg);
@@ -1288,39 +1356,61 @@ export function createHostOpsController({
       void evaluateAutoDisplaySleep();
     }
     const mins = Math.round((displaySleepCfg.idleThresholdSec / 60) * 10) / 10;
+    const isLockMode = nextMode === "lock";
     return {
       ok: true,
       action: "auto-sleep",
       displaySleep: getDisplaySleepStatus(),
       message: nextEnabled
-        ? `已开启「双屏自动息屏」（使用 DSH Go 且主副双屏连在一起、键鼠空闲满 ${mins} 分钟时自动仅息屏，后台照常运行）。`
-        : "已关闭「双屏自动息屏」，电脑屏幕将保持常亮。"
+        ? isLockMode
+          ? `已开启「双屏自动锁屏」（使用 DSH Go 且主副双屏连在一起、键鼠空闲满 ${mins} 分钟时仅锁屏不断信号，防止扩展坞/外接屏睡死）。`
+          : `已开启「双屏自动息屏」（使用 DSH Go 且主副双屏连在一起、键鼠空闲满 ${mins} 分钟时自动仅息屏，后台照常运行）。`
+        : isLockMode
+          ? "已关闭「双屏自动锁屏」，电脑屏幕将保持不自动锁屏。"
+          : "已关闭「双屏自动息屏」，电脑屏幕将保持常亮。"
     };
   }
 
-  async function triggerDisplaySleep({ reason = "manual", manual = true } = {}) {
-    const res = await sleepDisplaysFn();
+  async function triggerDisplaySleep({ reason = "manual", manual = true, mode = displaySleepCfg.mode } = {}) {
+    const effectiveMode = normalizeDisplaySleepMode(mode);
+    const res = await sleepDisplaysFn({ mode: effectiveMode });
     if (res?.ok) {
       lastDisplaySleepAt = nowFn();
       lastDisplaySleepReason = reason;
       if (lastDisplayProbe?.ok) {
-        lastDisplayProbe = {
-          ...lastDisplayProbe,
-          anyAwake: false,
-          displays: lastDisplayProbe.displays.map((d) => ({ ...d, asleep: true }))
-        };
+        if (effectiveMode === "lock") {
+          lastDisplayProbe = {
+            ...lastDisplayProbe,
+            screenLocked: true
+          };
+        } else {
+          lastDisplayProbe = {
+            ...lastDisplayProbe,
+            anyAwake: false,
+            displays: lastDisplayProbe.displays.map((d) => ({ ...d, asleep: true }))
+          };
+        }
       }
-      writeLog("host-ops: display sleep executed", { reason, manual });
+      writeLog("host-ops: display sleep executed", { reason, manual, mode: effectiveMode });
     } else {
-      writeLog("host-ops: display sleep failed", { reason, manual, error: res?.message || "unknown" });
+      writeLog("host-ops: display sleep failed", { reason, manual, mode: effectiveMode, error: res?.message || "unknown" });
     }
     return {
       ok: Boolean(res?.ok),
       action: "sleep-display",
+      mode: effectiveMode,
       reason,
       manual,
       displaySleep: getDisplaySleepStatus(),
-      message: res?.message || (res?.ok ? "已将电脑屏幕息屏（后台继续运行）。" : "屏幕息屏失败。")
+      message:
+        res?.message ||
+        (res?.ok
+          ? effectiveMode === "lock"
+            ? "已锁屏（不断显示器视频信号，后台继续运行）。"
+            : "已将电脑屏幕息屏（后台继续运行）。"
+          : effectiveMode === "lock"
+            ? "锁屏失败。"
+            : "屏幕息屏失败。")
     };
   }
 
@@ -1341,13 +1431,21 @@ export function createHostOpsController({
       lastDisplayProbe = probe;
       lastHidIdleSec = idleSec;
 
+      const mode = normalizeDisplaySleepMode(displaySleepCfg.mode);
       if (!displaySleepCfg.enabled) return { triggered: false, reason: "disabled", probe, idleSec };
       if (!isDshGoActive(nowFn())) return { triggered: false, reason: "dsh_go_inactive", probe, idleSec };
       if (!probe?.ok) return { triggered: false, reason: "probe_failed", probe, idleSec };
       if (probe.count < displaySleepCfg.minDisplayCount) {
         return { triggered: false, reason: "single_display", probe, idleSec };
       }
-      if (!probe.anyAwake) {
+      if (mode === "lock") {
+        if (probe.screenLocked) {
+          return { triggered: false, reason: "already_locked", probe, idleSec };
+        }
+        if (!probe.anyAwake) {
+          return { triggered: false, reason: "already_asleep", probe, idleSec };
+        }
+      } else if (!probe.anyAwake) {
         return { triggered: false, reason: "already_asleep", probe, idleSec };
       }
       if (idleSec === null || idleSec < displaySleepCfg.idleThresholdSec) {
@@ -1357,8 +1455,14 @@ export function createHostOpsController({
         return { triggered: false, reason: "cooldown", probe, idleSec };
       }
 
-      const sleepRes = await triggerDisplaySleep({ reason: "dsh-go-dual-display-idle", manual: false });
-      return { triggered: Boolean(sleepRes.ok), reason: sleepRes.ok ? "slept" : "sleep_failed", probe, idleSec, sleepRes };
+      const sleepRes = await triggerDisplaySleep({ reason: "dsh-go-dual-display-idle", manual: false, mode });
+      return {
+        triggered: Boolean(sleepRes.ok),
+        reason: sleepRes.ok ? (mode === "lock" ? "locked" : "slept") : "sleep_failed",
+        probe,
+        idleSec,
+        sleepRes
+      };
     })().finally(() => {
       if (displaySleepEvalPromise === task) displaySleepEvalPromise = null;
     });
@@ -1614,14 +1718,21 @@ export function createHostOpsController({
           const result = triggerUiReload(String(body?.reason ?? "dsh-go"));
           return sendJson(res, 200, result);
         }
-        if (action === "sleep-display" || action === "sleep") {
-          const result = await triggerDisplaySleep({ reason: String(body?.reason ?? "http"), manual: true });
+        if (action === "sleep-display" || action === "sleep" || action === "lock" || action === "lock-screen") {
+          const result = await triggerDisplaySleep({
+            reason: String(body?.reason ?? "http"),
+            manual: true,
+            mode: body?.mode ?? (action === "lock" || action === "lock-screen" ? "lock" : displaySleepCfg.mode)
+          });
           return sendJson(res, result.ok ? 200 : 500, result);
         }
         if (action === "auto-sleep" || action === "toggle-auto-sleep") {
           const nextEnabled =
             typeof body?.enabled === "boolean" ? body.enabled : !displaySleepCfg.enabled;
-          const result = setAutoDisplaySleep(nextEnabled, { idleThresholdSec: body?.idleThresholdSec });
+          const result = setAutoDisplaySleep(nextEnabled, {
+            idleThresholdSec: body?.idleThresholdSec,
+            mode: body?.mode
+          });
           return sendJson(res, 200, result);
         }
         if (action === "auto-resume" || action === "toggle-auto-resume") {
@@ -1665,8 +1776,9 @@ export function createHostOpsController({
       const res = triggerUiReload("slash-command");
       return { kind: "success", text: res.message };
     }
-    if (sub === "sleep" || sub === "sleep-display" || sub === "screen-off") {
-      const res = await triggerDisplaySleep({ reason: "slash-command", manual: true });
+    if (sub === "sleep" || sub === "sleep-display" || sub === "screen-off" || sub === "lock" || sub === "lock-screen") {
+      const requestedMode = sub === "lock" || sub === "lock-screen" ? "lock" : displaySleepCfg.mode;
+      const res = await triggerDisplaySleep({ reason: "slash-command", manual: true, mode: requestedMode });
       return { kind: res.ok ? "success" : "error", text: res.message };
     }
     if (sub === "auto-sleep" || sub === "autosleep") {
@@ -1721,13 +1833,15 @@ export function createHostOpsController({
           : "无待安装新包"
       }`,
       `- 活跃任务：${st.activeSessions?.count || 0} 个 · 在线桌面窗口：${st.connectedUiClients} 个`,
-      `- 双屏息屏：${
+      `- 双屏保护：${
         st.displaySleep?.enabled
-          ? `自动息屏已开（双屏+键鼠空闲 ${Math.round((st.displaySleep.idleThresholdSec || 180) / 60)} 分钟）`
-          : "自动息屏已关"
+          ? `${st.displaySleep.mode === "lock" ? "自动锁屏（不断信号）" : "自动息屏"}已开（双屏+键鼠空闲 ${Math.round((st.displaySleep.idleThresholdSec || 180) / 60)} 分钟）`
+          : `${st.displaySleep?.mode === "lock" ? "自动锁屏" : "自动息屏"}已关`
       }${
         st.displaySleep?.displayCount !== null && st.displaySleep?.displayCount !== undefined
-          ? ` · 当前 ${st.displaySleep.displayCount} 块屏（${st.displaySleep.anyAwake ? "亮屏" : "已息屏"}）`
+          ? ` · 当前 ${st.displaySleep.displayCount} 块屏（${
+              st.displaySleep.screenLocked ? "已锁屏" : st.displaySleep.anyAwake ? "亮屏" : "已息屏"
+            }）`
           : ""
       }`,
       `- 重启自动续跑：${
