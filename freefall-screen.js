@@ -183,22 +183,64 @@ def extract_active_tasks(tasks):
             })
     return out
 
+def friendly_mode_error(err_msg: str, target_mode: str = "", brain_status: dict | None = None) -> dict:
+    lower = str(err_msg or "").lower()
+    local_only = bool((brain_status or {}).get("local", False))
+    consent = bool((brain_status or {}).get("driveConsent", False))
+    avail = (brain_status or {}).get("modes") or []
+    if "mode unavailable on this client" in lower or "drive requires explicit app consent" in lower:
+        if local_only:
+            msg = "电脑端 FreefallApp 未连接，当前仅支持演练模式（请先在电脑端打开 FreefallApp）"
+        elif target_mode == "drive" and not consent:
+            msg = "电脑端 FreefallApp 尚未开启 Drive 实操授权，请先在电脑端 Freefall 设置中打开「Allow Drive」"
+        else:
+            msg = f"电脑端当前未开放 {target_mode or '该'} 模式（可用：{', '.join(avail) if avail else 'dry-run'}）"
+        return {
+            "ok": False,
+            "error": msg,
+            "errorCode": "mode_unavailable",
+            "availableModes": avail,
+            "driveConsent": consent,
+            "clientConnected": not local_only,
+        }
+    return {"ok": False, "error": str(err_msg)}
+
+async def query_brain_status():
+    try:
+        st = await bridge.call("status")
+        if isinstance(st, dict):
+            return True, st
+    except Exception:
+        pass
+    return False, None
+
 async def handle(req):
     action = req.get("action")
     if action == "status":
         chosen, displays = pick_display_obj(req.get("displayId"))
         brain_ok = False
         tasks = []
+        brain_status = None
         try:
             tasks = await bridge.call("tasks")
             brain_ok = True
         except Exception:
             tasks = []
+        if brain_ok:
+            _, brain_status = await query_brain_status()
         active = extract_active_tasks(tasks)
+        current_mode = (brain_status or {}).get("mode") or "background"
+        available_modes = (brain_status or {}).get("modes") or (["dry-run", "background"] if brain_ok else ["dry-run"])
+        drive_consent = bool((brain_status or {}).get("driveConsent", False))
+        client_connected = bool(brain_ok and not (brain_status or {}).get("local", False))
         return {
             "ok": True,
             "sleeping": len(displays) == 0,
             "brainRunning": brain_ok,
+            "clientConnected": client_connected,
+            "currentMode": current_mode,
+            "availableModes": available_modes,
+            "driveConsent": drive_consent,
             "defaultDisplayId": int(chosen.display_id) if chosen else None,
             "displays": serialize_displays(displays),
             "tasksCount": len(tasks) if isinstance(tasks, list) else 0,
@@ -324,16 +366,24 @@ async def handle(req):
         mode = normalize_mode(req.get("mode"))
         if not mode:
             return {"ok": False, "error": "invalid mode (expected dry-run, background, or drive)"}
-        res = await bridge.call("set_mode", mode=mode)
-        return {"ok": True, "mode": mode, "result": res}
+        try:
+            res = await bridge.call("set_mode", mode=mode)
+            return {"ok": True, "mode": mode, "result": res}
+        except Exception as e:
+            _, st = await query_brain_status()
+            return friendly_mode_error(str(e), mode, st)
 
     if action == "run_task":
         text = str(req.get("text") or "").strip()
         if not text:
             return {"ok": False, "error": "empty task text"}
         mode = normalize_mode(req.get("mode")) or "background"
-        res = await bridge.call("run_task", text=text, mode=mode)
-        return {"ok": True, "mode": mode, "result": res}
+        try:
+            res = await bridge.call("run_task", text=text, mode=mode)
+            return {"ok": True, "mode": mode, "result": res}
+        except Exception as e:
+            _, st = await query_brain_status()
+            return friendly_mode_error(str(e), mode, st)
 
     return {"ok": False, "error": f"unknown action: {action}"}
 
@@ -522,11 +572,22 @@ export function createFreefallScreenController({
           const quality = Number(url.searchParams.get("quality") || 74);
           const lastHash = url.searchParams.get("lastHash") || "";
           const wasSharp = url.searchParams.get("wasSharp") === "1";
-          const result = await callWorker({ action: "frame", displayId, maxEdge, quality, lastHash, wasSharp });
+          const sharpenOnIdle = url.searchParams.get("sharpenOnIdle") !== "0";
+          const result = await callWorker({ action: "frame", displayId, maxEdge, quality, lastHash, wasSharp, sharpenOnIdle });
+          if (result?.sleeping) {
+            res.writeHead(204, {
+              "Cache-Control": "no-store",
+              "X-Screen-Sleeping": "1",
+              "X-Frame-Ms": String(result.frameMs ?? 0),
+            });
+            res.end();
+            return;
+          }
           if (result?.unchanged) {
             res.writeHead(304, {
               "Cache-Control": "no-store",
               "X-Frame-Hash": String(result.frameHash || ""),
+              "X-Frame-Sharp": result.sharp ? "1" : "0",
               "X-Frame-Ms": String(result.frameMs ?? 0),
             });
             res.end();
