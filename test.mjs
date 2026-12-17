@@ -1473,8 +1473,8 @@ test("isGenericWebGeminiRefusal covers new refusal variants without false positi
 
 test("sanitizeHistoryForWebGemini and buildCompactHistoryContext scrub local paths, file URLs, and session IDs", () => {
   const raw = [
-    "请查看 [relay_client.dart](<file:///Users/alice/Documents/dsh调优/dsh-go/app/lib/relay_client.dart#L10-L45>) 和 [说明](file:///Users/alice/docs/design.md)。",
-    "还有裸链接 file:///Users/alice/work/foo.js#L9 以及路径 /Users/alice/Documents/dsh调优/dsh-go/pubspec.yaml。",
+    "请查看 [relay_client.dart](<file:///Users/alice/Documents/demo-project/dsh-go/app/lib/relay_client.dart#L10-L45>) 和 [说明](file:///Users/alice/docs/design.md)。",
+    "还有裸链接 file:///Users/alice/work/foo.js#L9 以及路径 /Users/alice/Documents/demo-project/dsh-go/pubspec.yaml。",
     "上次在 session-1234abcd-5678-90ef-1234-567890abcdef 里排查过。"
   ].join("\n");
 
@@ -1485,7 +1485,7 @@ test("sanitizeHistoryForWebGemini and buildCompactHistoryContext scrub local pat
   assert.match(cleaned, /`relay_client\.dart#L10-L45`/);
   assert.match(cleaned, /说明（`design\.md`）/);
   assert.match(cleaned, /`foo\.js#L9`/);
-  assert.match(cleaned, /Documents\/dsh调优\/dsh-go\/pubspec\.yaml/);
+  assert.match(cleaned, /Documents\/demo-project\/dsh-go\/pubspec\.yaml/);
   assert.match(cleaned, /本地历史会话/);
 
   const u1 = { id: "u1", role: "user", content: raw, source: { kind: "user" } };

@@ -180,7 +180,6 @@ const DEFAULT_PROVIDER_NAME = "思考强度直选";
 const DEFAULT_SOURCE_PROVIDERS = ["antigravity"];
 const DEFAULT_PIN_MODELS = ["gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen"];
 const DEFAULT_MD_ROOTS = [
-  path.join(os.homedir(), "Documents", "dsh调优"),
   path.join(os.homedir(), "Documents")
 ];
 const DEFAULT_AUTO_COMPACT_WINDOW = 400_000;

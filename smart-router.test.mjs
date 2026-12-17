@@ -253,8 +253,8 @@ test("第4轮：免费池绝不覆盖反重力Google付费池、无独立Claude�
     assert.notEqual(decision.effort, "low");
 
     // 中文路径 fileURLToPath 解码
-    const decoded = resolvePluginDir("file:///Users/leidai/Documents/dsh%E8%B0%83%E4%BC%98/plugins/dsh-go-effort/index.js");
-    assert.equal(decoded, "/Users/leidai/Documents/dsh调优/plugins/dsh-go-effort");
+    const decoded = resolvePluginDir("file:///Users/demo/Documents/%E4%B8%AD%E6%96%87%E7%9B%AE%E5%BD%95/plugins/dsh-go-effort/index.js");
+    assert.equal(decoded, "/Users/demo/Documents/中文目录/plugins/dsh-go-effort");
 
     // 320KB 原子轮转不留残余 .tmp
     const logFile = path.join(tmpDir, "runtime.log");

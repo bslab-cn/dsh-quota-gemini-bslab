@@ -1,10 +1,26 @@
 import { spawn } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 
 export const FREEFALL_SCREEN_API_PATH = "/api/dsh-go-effort/freefall-screen";
 
-const DEFAULT_FREEFALL_DIR = "/Users/leidai/Documents/computeruse/freefall";
+function resolveDefaultFreefallDir() {
+  const fromEnv = (process.env.DSH_FREEFALL_DIR || process.env.FREEFALL_DIR || "").trim();
+  if (fromEnv) return fromEnv;
+  const home = os.homedir();
+  const candidates = [
+    path.join(home, "Documents", "computeruse", "freefall"),
+    path.join(home, "freefall"),
+    path.join(home, ".freefall"),
+  ];
+  for (const dir of candidates) {
+    if (fs.existsSync(path.join(dir, ".venv", "bin", "python"))) return dir;
+  }
+  return path.join(home, "freefall");
+}
+
+const DEFAULT_FREEFALL_DIR = resolveDefaultFreefallDir();
 const WORKER_IDLE_MS = 25_000;
 const REQUEST_TIMEOUT_MS = 10_000;
 
