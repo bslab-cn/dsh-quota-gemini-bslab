@@ -22,6 +22,7 @@
     "web-gemini-cli.mjs",
     "gemini-desktop-driver.js",
     "host-ops.js",
+    "freefall-screen.js",
     "task-radar-bridge.mjs",
     "cordis.patch.yml",
     "src/",
