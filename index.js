@@ -294,13 +294,35 @@ function handleEffortModeHttpRequest(req, res, runtimeState, logFn = () => {}) {
   return Promise.resolve();
 }
 
-function inferQuotaFamilyFromModel(modelId) {
-  const s = String(modelId || "").trim().toLowerCase();
-  if (!s) return "";
-  if (/(claude|anthropic|sonnet|opus|haiku|fable)/.test(s)) return "anthropic";
-  if (/(^gpt|\/gpt|openai|gpt-oss|codex|astra|sol|terra|luna|o1-|o3-|o4-)/.test(s)) return "openai";
-  if (/(gemini|google|neon|carbon|hydrogen|argon|flash|pro)/.test(s)) return "google";
+function inferQuotaFamilyFromModel(modelId, providerId = "") {
+  const combined = `${String(providerId || "").trim()} ${String(modelId || "").trim()}`.trim().toLowerCase();
+  if (!combined) return "";
+  if (/(local-free|本机免费|omlx|ollama|lmstudio)/.test(combined)) return "local-free";
+  if (/(gemini-free|免费双子星|free-dock|web-gemini)/.test(combined)) return "gemini-free";
+  if (/(00-omni-auto|omni-auto|智驭)/.test(combined)) return "__omni_auto__";
+  if (/(claude|anthropic|sonnet|opus|haiku|fable)/.test(combined)) return "anthropic";
+  if (/(^gpt|\bgpt[-_ ]|\/gpt|__gpt|openai|gpt-oss|codex|astra|sol|terra|luna|\bo1-|\bo3-|\bo4-)/.test(combined)) return "openai";
+  if (/(gemini|google|antigravity|neon|carbon|hydrogen|argon|flash|pro)/.test(combined)) return "google";
   return "";
+}
+
+function selectFamilyForQuota(summary, inferredFamily) {
+  if (!summary || !Array.isArray(summary.families) || summary.families.length === 0) return null;
+  if (inferredFamily === "__omni_auto__") {
+    const paid = summary.families.filter((f) => f && !/free|local/i.test(String(f.poolKey || f.key || "")));
+    const healthy = paid
+      .filter((f) => !f.inCooldown && !f.rateLimited && !f.weeklyExhausted)
+      .sort((a, b) => (b.effectiveWeekly ?? b.weekly ?? 0) - (a.effectiveWeekly ?? a.weekly ?? 0));
+    if (healthy.length > 0) return healthy[0];
+    if (paid.length > 0) return paid[0];
+  }
+  if (inferredFamily) {
+    const exact = summary.families.find(
+      (f) => f && (f.key === inferredFamily || f.poolKey === inferredFamily || f.provider === inferredFamily)
+    );
+    if (exact) return exact;
+  }
+  return summary.primary || summary.families[0];
 }
 
 async function handleQuotaHttpRequest(req, res, cfg, opts = {}) {
@@ -316,11 +338,15 @@ async function handleQuotaHttpRequest(req, res, cfg, opts = {}) {
   const now = typeof opts.now === "number" ? opts.now : Date.now();
   let sessionId = "";
   let requestedFamily = "";
+  let requestedModel = "";
+  let requestedProvider = "";
   let forceRefresh = false;
   try {
     const parsedUrl = new URL(req?.url || QUOTA_API_PATH, "http://127.0.0.1");
     sessionId = String(parsedUrl.searchParams.get("sessionId") || "").trim();
     requestedFamily = String(parsedUrl.searchParams.get("family") || "").trim().toLowerCase();
+    requestedModel = String(parsedUrl.searchParams.get("model") || "").trim();
+    requestedProvider = String(parsedUrl.searchParams.get("provider") || "").trim();
     const rf = parsedUrl.searchParams.get("refresh");
     forceRefresh = rf === "1" || rf === "true";
   } catch {}
@@ -344,14 +370,21 @@ async function handleQuotaHttpRequest(req, res, cfg, opts = {}) {
     return;
   }
 
-  let activeModel = "";
-  if (sessionId && typeof opts.resolveSessionModelFn === "function") {
+  let activeModel = requestedModel;
+  let activeProvider = requestedProvider;
+  if (!activeModel && sessionId && typeof opts.resolveSessionModelFn === "function") {
     try {
-      activeModel = String(opts.resolveSessionModelFn(sessionId) || "").trim();
+      const resolved = opts.resolveSessionModelFn(sessionId);
+      if (resolved && typeof resolved === "object") {
+        activeModel = String(resolved.model || "").trim();
+        activeProvider = activeProvider || String(resolved.provider || "").trim();
+      } else {
+        activeModel = String(resolved || "").trim();
+      }
     } catch {}
   }
-  const inferredFamily = requestedFamily || inferQuotaFamilyFromModel(activeModel);
-  const active = (inferredFamily && summary.families.find((f) => f.key === inferredFamily)) || summary.primary || summary.families[0];
+  const inferredFamily = requestedFamily || inferQuotaFamilyFromModel(activeModel, activeProvider);
+  const active = selectFamilyForQuota(summary, inferredFamily);
 
   sendEffortJson(res, 200, {
     ok: true,
@@ -541,10 +574,53 @@ export function apply(ctx, entryConfig = {}) {
       ? { resumeQueuePath: entryConfig.resumeQueuePath }
       : (canUseDefaultResumeQueue ? {} : { resumeQueuePath: null }))
   });
+  const resolveSessionModelInfo = (sid) => {
+    if (!sid) return { provider: "", model: "" };
+    try {
+      const agent = ctx.get?.("agents")?.get?.(sid) ?? ctx.agents?.get?.(sid);
+      const sess = ctx.get?.("sessions")?.get?.(sid) ?? ctx.sessions?.get?.(sid);
+      const rawCandidates = [
+        agent?.model,
+        agent?.session?.model,
+        agent?.session?.header?.model,
+        sess?.model,
+        sess?.header?.model,
+        sess?.lastModel
+      ];
+      let provider = String(
+        agent?.provider ?? agent?.session?.provider ?? sess?.provider ?? sess?.header?.provider ?? ""
+      ).trim();
+      let model = "";
+      for (const rawModel of rawCandidates) {
+        if (!rawModel) continue;
+        if (typeof rawModel === "string" && rawModel.trim()) {
+          model = rawModel.trim();
+          break;
+        }
+        if (typeof rawModel === "object") {
+          const id = String(rawModel.id ?? rawModel.model ?? rawModel.name ?? "").trim();
+          const prov = String(rawModel.provider ?? "").trim();
+          if (prov && !provider) provider = prov;
+          if (id) {
+            model = id;
+            break;
+          }
+        }
+      }
+      return { provider, model };
+    } catch {
+      return { provider: "", model: "" };
+    }
+  };
+
   const nativeBridge = registerGoEffortDshGoNative(ctx, {
     runtimeState,
     hostOps,
     readQuotaSummary: () => readQuotaSummary(),
+    resolveActiveFamily: (sid) => {
+      const info = resolveSessionModelInfo(sid);
+      return inferQuotaFamilyFromModel(info.model, info.provider);
+    },
     formatCacheWarmth: () => formatCacheWarmthStatus(runtimeState.cacheTracker),
     writeLog
   });
@@ -1037,20 +1113,7 @@ export function apply(ctx, entryConfig = {}) {
           handler: guardDshRouteHandler(connection, (req, res) =>
             void handleQuotaHttpRequest(req, res, cfg, {
               readQuotaSummaryAsync,
-              resolveSessionModelFn: (sid) => {
-                if (!sid) return "";
-                try {
-                  const sess = ctx.get?.("sessions")?.get?.(sid) ?? ctx.sessions?.get?.(sid);
-                  const rawModel = sess?.model ?? sess?.header?.model ?? sess?.lastModel ?? "";
-                  if (typeof rawModel === "string") return rawModel;
-                  if (rawModel && typeof rawModel === "object") {
-                    return String(rawModel.id ?? rawModel.model ?? rawModel.name ?? "");
-                  }
-                  return "";
-                } catch {
-                  return "";
-                }
-              }
+              resolveSessionModelFn: resolveSessionModelInfo
             })
           )
         });

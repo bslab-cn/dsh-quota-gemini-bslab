@@ -1674,19 +1674,87 @@ window.__ModuleLoader__.load({
         return createPortal && typeof document !== "undefined" && document.body ? createPortal(body, document.body) : body;
       }
 
+      function inferClientQuotaFamily(rawText) {
+        const s = String(rawText || "").trim().toLowerCase();
+        if (!s) return "";
+        if (/(local-free|本机免费|omlx|ollama|lmstudio)/.test(s)) return "local-free";
+        if (/(gemini-free|免费双子星|free-dock|web-gemini)/.test(s)) return "gemini-free";
+        if (/(00-omni-auto|omni-auto|智驭)/.test(s)) return "__omni_auto__";
+        if (/(claude|anthropic|sonnet|opus|haiku|fable)/.test(s)) return "anthropic";
+        if (/(^gpt|\bgpt[-_ ]|\/gpt|__gpt|openai|gpt-oss|codex|astra|sol|terra|luna|\bo1-|\bo3-|\bo4-)/.test(s)) return "openai";
+        if (/(gemini|google|antigravity|neon|carbon|hydrogen|argon)/.test(s)) return "google";
+        return "";
+      }
+
+      function detectComposerModelHint(props, btnEl) {
+        const directParts = [
+          props?.provider,
+          props?.model?.provider,
+          props?.model?.id,
+          props?.model?.name,
+          typeof props?.model === "string" ? props.model : "",
+          props?.selectedModel?.provider,
+          props?.selectedModel?.id,
+          props?.selectedModel?.name,
+          props?.session?.provider,
+          typeof props?.session?.model === "string" ? props.session.model : props?.session?.model?.id,
+        ].filter((v) => typeof v === "string" && v.trim());
+        for (const part of directParts) {
+          if (inferClientQuotaFamily(part)) return part.trim();
+        }
+        if (!btnEl || typeof btnEl.closest !== "function") return "";
+        const scope =
+          btnEl.closest("form") ||
+          btnEl.closest("[class*='composer'], [class*='Composer'], [class*='input-box'], [class*='chat-input']") ||
+          btnEl.parentElement?.parentElement ||
+          null;
+        if (!scope || typeof scope.querySelectorAll !== "function") return "";
+        const controls = scope.querySelectorAll("button, [role='combobox'], [role='button']");
+        for (const el of controls) {
+          if (!el || el === btnEl || el.getAttribute?.("data-dge-quota-badge") === "1") continue;
+          const label = `${el.getAttribute?.("aria-label") || ""} ${el.getAttribute?.("title") || ""} ${el.textContent || ""}`
+            .replace(/\s+/g, " ")
+            .trim();
+          if (!label || label.length > 140) continue;
+          if (inferClientQuotaFamily(label)) return label;
+        }
+        return "";
+      }
+
+      function pickClientActiveFamily(data, modelHint) {
+        const families = Array.isArray(data?.families) ? data.families : [];
+        const fam = inferClientQuotaFamily(modelHint);
+        if (fam === "__omni_auto__") {
+          const paid = families.filter((f) => f && !/free|local/i.test(String(f.poolKey || f.key || "")));
+          const healthy = paid
+            .filter((f) => !f.inCooldown && !f.rateLimited && !f.weeklyExhausted)
+            .sort((a, b) => (b.effectiveWeekly ?? b.weekly ?? 0) - (a.effectiveWeekly ?? a.weekly ?? 0));
+          if (healthy.length > 0) return healthy[0];
+          if (paid.length > 0) return paid[0];
+        }
+        if (fam) {
+          const hit = families.find((f) => f && (f.key === fam || f.poolKey === fam || f.provider === fam));
+          if (hit) return hit;
+        }
+        return data?.active || data?.primary || families[0] || null;
+      }
+
       function QuotaRingComposerBadge(props) {
         const sessionId = detectSessionId(props);
         const [data, setData] = useState(null);
         const [loading, setLoading] = useState(false);
         const [open, setOpen] = useState(false);
+        const [modelHint, setModelHint] = useState(() => detectComposerModelHint(props, null));
         const btnRef = useRef(null);
         const mountedRef = useRef(true);
         const seqRef = useRef(0);
         const abortRef = useRef(null);
         const inFlightRef = useRef(null);
         const lastWakeAtRef = useRef(0);
+        const modelHintRef = useRef(modelHint);
+        modelHintRef.current = modelHint;
 
-        const fetchQuota = useCallback(async (forceRefresh = false) => {
+        const fetchQuota = useCallback(async (forceRefresh = false, hintOverride = "") => {
           if (!forceRefresh && inFlightRef.current) {
             return inFlightRef.current;
           }
@@ -1701,6 +1769,10 @@ window.__ModuleLoader__.load({
             try {
               const params = new URLSearchParams();
               if (sessionId) params.set("sessionId", sessionId);
+              const hint = String(hintOverride || modelHintRef.current || "").trim();
+              const fam = inferClientQuotaFamily(hint);
+              if (fam && fam !== "__omni_auto__") params.set("family", fam);
+              else if (hint) params.set("model", hint.slice(0, 80));
               if (forceRefresh) params.set("refresh", "1");
               const qs = params.toString();
               const init = {
@@ -1730,6 +1802,44 @@ window.__ModuleLoader__.load({
           })();
           inFlightRef.current = task;
           return task;
+        }, [sessionId]);
+
+        useEffect(() => {
+          const next = detectComposerModelHint(props, btnRef.current);
+          if (next && next !== modelHintRef.current) {
+            setModelHint(next);
+          }
+        }, [props?.model, props?.provider, props?.selectedModel, props?.session?.model]);
+
+        useEffect(() => {
+          if (typeof MutationObserver !== "function" || !btnRef.current) return;
+          const scope =
+            btnRef.current.closest?.("form") ||
+            btnRef.current.closest?.("[class*='composer'], [class*='Composer'], [class*='input-box'], [class*='chat-input']") ||
+            btnRef.current.parentElement?.parentElement ||
+            null;
+          if (!scope) return;
+          let debounceTimer = null;
+          const syncHintFromDom = () => {
+            if (!mountedRef.current) return;
+            const next = detectComposerModelHint(props, btnRef.current);
+            if (next && next !== modelHintRef.current) {
+              modelHintRef.current = next;
+              setModelHint(next);
+            }
+          };
+          syncHintFromDom();
+          const observer = new MutationObserver(() => {
+            if (debounceTimer) window.clearTimeout(debounceTimer);
+            debounceTimer = window.setTimeout(syncHintFromDom, 120);
+          });
+          try {
+            observer.observe(scope, { subtree: true, childList: true, characterData: true });
+          } catch {}
+          return () => {
+            if (debounceTimer) window.clearTimeout(debounceTimer);
+            try { observer.disconnect(); } catch {}
+          };
         }, [sessionId]);
 
         useEffect(() => {
@@ -1775,7 +1885,7 @@ window.__ModuleLoader__.load({
           };
         }, [fetchQuota]);
 
-        const active = data?.active || data?.primary || null;
+        const active = pickClientActiveFamily(data, modelHint);
         if (!data?.available || !active) return null;
 
         const has5h = typeof active.fiveHour === "number" && Number.isFinite(active.fiveHour);
@@ -1787,7 +1897,8 @@ window.__ModuleLoader__.load({
         const primaryPct = hasWk && (active.weekly <= 20 || !has5h || active.weekly < active.fiveHour)
           ? active.weekly
           : (has5h ? active.fiveHour : active.weekly);
-        const isLow = Boolean(active.rateLimited || active.inCooldown) || (has5h && active.fiveHour <= 20) || (hasWk && active.weekly <= 20);
+        const isFreePool = /free|local/i.test(String(active.poolKey || active.key || ""));
+        const isLow = !isFreePool && (Boolean(active.rateLimited || active.inCooldown) || (has5h && active.fiveHour <= 20) || (hasWk && active.weekly <= 20));
         const tipParts = [];
         if (hasWk) tipParts.push(`${has5h ? "内环 " : ""}周总额度 ${active.weekly}%${active.weeklyReset ? `（${active.weeklyReset}）` : ""}`);
         if (has5h) tipParts.push(`外环 5小时池 ${active.fiveHour}%${active.fiveHourReset ? `（${active.fiveHourReset}）` : ""}`);
@@ -1804,6 +1915,7 @@ window.__ModuleLoader__.load({
               type: "button",
               className: `dge-quota-btn${isLow ? " is-low" : ""}`,
               "data-dge-quota-badge": "1",
+              "data-dge-quota-family": String(active.poolKey || active.key || ""),
               "data-metric-kind": "quota",
               title: tooltip,
               "aria-label": tooltip,
@@ -1816,12 +1928,22 @@ window.__ModuleLoader__.load({
             statusOnly
               ? h("span", { style: { color: active.rateLimited ? "#f97316" : "#10b981", fontSize: "10px", lineHeight: 1 } }, "●")
               : renderDualRingSvg(h, active.fiveHour, active.weekly, 18),
-            h("span", null, statusOnly ? (active.rateLimited ? "限流" : "在线") : (active.inCooldown ? "冷却" : `${primaryPct}%`)),
+            h(
+              "span",
+              null,
+              statusOnly
+                ? (active.rateLimited ? "限流" : "在线")
+                : active.inCooldown
+                  ? "冷却"
+                  : isFreePool
+                    ? "0费"
+                    : `${primaryPct}%`,
+            ),
           ),
           h(QuotaDetailPopover, {
             open,
             anchorRef: btnRef,
-            data,
+            data: active && active !== data?.active ? { ...data, active, activeFamily: active.key } : data,
             loading,
             onClose: () => setOpen(false),
             onRefresh: () => fetchQuota(true),

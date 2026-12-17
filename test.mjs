@@ -3672,7 +3672,7 @@ test("HTTP 路由强制通过 DSH connection 准入校验（requestRejection / a
   });
 
   assert.deepEqual(injectDeps, ["webServer", "connection"]);
-  assert.equal(mounted.length, 5);
+  assert.equal(mounted.length, 6);
 
   for (const r of mounted) {
     let status = 0;

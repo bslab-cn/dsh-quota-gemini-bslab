@@ -394,3 +394,44 @@ test("dsh-go-effort isolates malformed inputs, deduplicates identical emits, and
   offStrip();
   host.dispose();
 });
+
+test("dsh-go-effort native strip & panel follow active session model family (Codex 87% never shadowed by Google 36%)", () => {
+  const host = createFakeBridgeCtx({ withDshGo: true });
+  const runtimeState = { effortOverride: "smart" };
+  const multiSummary = {
+    primary: { key: "google", label: "Google (Gemini)", fiveHour: 74, weekly: 36, effectiveFiveHour: 74, effectiveWeekly: 36 },
+    families: [
+      { key: "google", label: "Google (Gemini)", fiveHour: 74, weekly: 36, effectiveFiveHour: 74, effectiveWeekly: 36 },
+      { key: "openai", poolKey: "codex", provider: "codex", label: "OpenAI (Codex)", fiveHour: null, weekly: 87, effectiveFiveHour: null, effectiveWeekly: 87 },
+      { key: "anthropic", poolKey: "claude-code", provider: "claude-code", label: "Claude (独立 pro)", fiveHour: 100, weekly: 95, effectiveFiveHour: 100, effectiveWeekly: 95 },
+    ],
+  };
+
+  registerGoEffortDshGoNative(host.ctx, {
+    runtimeState,
+    readQuotaSummary: () => multiSummary,
+    resolveActiveFamily: (sid) => (sid === "sess_codex" ? "openai" : sid === "sess_claude" ? "anthropic" : "google"),
+  });
+
+  const codexStrip = [];
+  const off1 = host.strips.get("quota-strip")({ sessionId: "sess_codex" }, (d) => codexStrip.push(d), { locale: "zh-CN" });
+  assert.match(codexStrip[0].text, /Codex周87%/);
+  assert.doesNotMatch(codexStrip[0].text, /36%/);
+  assert.ok([...codexStrip[0].text].length <= 24);
+
+  const codexPanel = [];
+  const off2 = host.panels.get("quota-panel").data({ sessionId: "sess_codex" }, (d) => codexPanel.push(d), { locale: "zh-CN" });
+  assert.equal(codexPanel[0].weeklyDisplay, "87%");
+  assert.equal(codexPanel[0].weeklyValue, 87);
+
+  const claudeStrip = [];
+  const off3 = host.strips.get("quota-strip")({ sessionId: "sess_claude" }, (d) => claudeStrip.push(d), { locale: "zh-CN" });
+  assert.match(claudeStrip[0].text, /Claude周95%/);
+  assert.match(claudeStrip[0].text, /5h100%/);
+  assert.ok([...claudeStrip[0].text].length <= 24);
+
+  off1();
+  off2();
+  off3();
+  host.dispose();
+});

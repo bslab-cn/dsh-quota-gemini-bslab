@@ -162,9 +162,38 @@ function resolveQuotaSnapshot(entry) {
   };
 }
 
-function buildStripData({ runtimeState, summary }, locale) {
+function shortPoolTag(entry, locale) {
+  if (!entry || typeof entry !== "object") return "";
+  const key = String(entry.poolKey || entry.key || "").toLowerCase();
+  if (key === "openai" || key === "codex") return "Codex";
+  if (key === "anthropic" || key === "claude-code") return "Claude";
+  if (key === "local-free" || key === "local") return isEnLocale(locale) ? "Local" : "本机";
+  if (key === "gemini-free") return isEnLocale(locale) ? "Free" : "免费";
+  return "";
+}
+
+function pickSummaryTargetPool(summary, activeFamilyKey = "") {
+  if (!summary || typeof summary !== "object") return null;
+  const families = Array.isArray(summary.families) ? summary.families : [];
+  const key = String(activeFamilyKey || "").trim().toLowerCase();
+  if (key === "__omni_auto__") {
+    const paid = families.filter((f) => f && !/free|local/i.test(String(f.poolKey || f.key || "")));
+    const healthy = paid
+      .filter((f) => !f.inCooldown && !f.rateLimited && !f.weeklyExhausted)
+      .sort((a, b) => (b.effectiveWeekly ?? b.weekly ?? 0) - (a.effectiveWeekly ?? a.weekly ?? 0));
+    if (healthy.length > 0) return healthy[0];
+    if (paid.length > 0) return paid[0];
+  }
+  if (key) {
+    const hit = families.find((f) => f && (f.key === key || f.poolKey === key || f.provider === key));
+    if (hit) return hit;
+  }
+  return summary.primary && typeof summary.primary === "object" ? summary.primary : families[0] || null;
+}
+
+function buildStripData({ runtimeState, summary, activeFamilyKey = "" }, locale) {
   const effortLabel = effortDisplayName(runtimeState?.effortOverride || "auto", locale);
-  const primary = summary?.primary;
+  const primary = pickSummaryTargetPool(summary, activeFamilyKey);
   if (!primary || typeof primary !== "object") {
     return {
       text: truncateText(t(locale, `思考 ${effortLabel} · 点看额度`, `Effort ${effortLabel} · Quota`), MAX_STRIP_LEN),
@@ -174,15 +203,22 @@ function buildStripData({ runtimeState, summary }, locale) {
   }
 
   const snap = resolveQuotaSnapshot(primary);
+  const poolPrefix = shortPoolTag(primary, locale);
   const parts = [effortLabel];
   const weeklyFirst = Boolean(
     snap.weekly !== null && (snap.weekly <= 20 || snap.inCooldown || snap.rateLimited || snap.fiveHour === null),
   );
 
   if (snap.inCooldown || snap.rateLimited) {
-    if (snap.weekly !== null) parts.push(`${t(locale, "周", "Wk")} ${snap.weekly}%`);
+    if (snap.weekly !== null) parts.push(`${poolPrefix ? `${poolPrefix}` : ""}${t(locale, "周", "Wk")} ${snap.weekly}%`);
     parts.push(t(locale, "冷却中", "Cooldown"));
     if (snap.fiveHour !== null && parts.length < 3) parts.push(`5h ${snap.fiveHour}%`);
+  } else if (poolPrefix) {
+    // 非主池（如 Codex / Claude）在 24 字手机条内优先紧凑展示周余量，绝不因截断丢失周百分比
+    const segs = [];
+    if (snap.weekly !== null) segs.push(`${poolPrefix}${t(locale, "周", "Wk")}${snap.weekly}%`);
+    if (snap.fiveHour !== null) segs.push(`5h${snap.fiveHour}%`);
+    if (segs.length > 0) parts.push(segs.join("/"));
   } else if (weeklyFirst) {
     if (snap.weekly !== null) parts.push(`${t(locale, "周", "Wk")} ${snap.weekly}%`);
     if (snap.fiveHour !== null) parts.push(`5h ${snap.fiveHour}%`);
@@ -200,9 +236,9 @@ function buildStripData({ runtimeState, summary }, locale) {
   };
 }
 
-function buildQuotaPanelData({ runtimeState, summary, cacheWarmthText }, locale) {
+function buildQuotaPanelData({ runtimeState, summary, cacheWarmthText, activeFamilyKey = "" }, locale) {
   const currentEffort = String(runtimeState?.effortOverride || "auto").toLowerCase();
-  const primary = summary?.primary && typeof summary.primary === "object" ? summary.primary : null;
+  const primary = pickSummaryTargetPool(summary, activeFamilyKey);
   const pSnap = resolveQuotaSnapshot(primary);
   const hasFiveHour = pSnap.fiveHour !== null;
   const hasWeekly = pSnap.weekly !== null;
@@ -676,7 +712,7 @@ function buildFallbackView(title, message) {
 
 export function registerGoEffortDshGoNative(
   ctx,
-  { runtimeState, hostOps, readQuotaSummary, formatCacheWarmth, writeLog, nowFn = () => Date.now() } = {},
+  { runtimeState, hostOps, readQuotaSummary, resolveActiveFamily, formatCacheWarmth, writeLog, nowFn = () => Date.now() } = {},
 ) {
   const changeListeners = new Set();
   const cleanupHandles = [];
@@ -729,6 +765,15 @@ export function registerGoEffortDshGoNative(
     }
   };
 
+  const safeResolveFamily = (scope) => {
+    if (typeof resolveActiveFamily !== "function") return "";
+    try {
+      return String(resolveActiveFamily(scope?.sessionId || "") || "").trim().toLowerCase();
+    } catch {
+      return "";
+    }
+  };
+
   const guard = createActionGuard(nowFn);
 
   const safeView = (builder, fallbackTitle) => (_scope, rawCaps) => {
@@ -741,8 +786,9 @@ export function registerGoEffortDshGoNative(
     }
   };
 
-  const safeSubscribe = (buildDataFn) => (_scope, emit, rawCaps) => {
+  const safeSubscribe = (buildDataFn) => (rawScope, emit, rawCaps) => {
     if (disposed || typeof emit !== "function") return () => {};
+    const scope = normalizeScope(rawScope);
     const caps = normalizeCaps(rawCaps);
     let active = true;
     let lastHash = "";
@@ -750,7 +796,7 @@ export function registerGoEffortDshGoNative(
     const push = () => {
       if (!active || disposed) return;
       try {
-        const nextData = buildDataFn(caps.locale);
+        const nextData = buildDataFn(caps.locale, scope);
         const hash = JSON.stringify(nextData);
         if (hash === lastHash) return;
         lastHash = hash;
@@ -832,7 +878,12 @@ export function registerGoEffortDshGoNative(
       track(
         dshGo.strip(
           "quota-strip",
-          safeSubscribe((locale) => buildStripData({ runtimeState, summary: safeReadSummary() }, locale)),
+          safeSubscribe((locale, scope) =>
+            buildStripData(
+              { runtimeState, summary: safeReadSummary(), activeFamilyKey: safeResolveFamily(scope) },
+              locale,
+            ),
+          ),
         ),
       );
     }
@@ -876,14 +927,19 @@ export function registerGoEffortDshGoNative(
     track(
       dshGo.panel("quota-panel", {
         view: safeView((locale) => buildQuotaPanelView(locale), "Quota"),
-        data: safeSubscribe((locale) =>
+        data: safeSubscribe((locale, scope) =>
           buildQuotaPanelData(
-            { runtimeState, summary: safeReadSummary(), cacheWarmthText: safeWarmthText() },
+            {
+              runtimeState,
+              summary: safeReadSummary(),
+              cacheWarmthText: safeWarmthText(),
+              activeFamilyKey: safeResolveFamily(scope),
+            },
             locale,
           ),
         ),
         actions: {
-          "select-effort": safeSyncAction((_scope, event) => {
+          "select-effort": safeSyncAction((scope, event) => {
             const rawVal = event.value && typeof event.value === "object" ? event.value.value : event.value;
             const picked = typeof rawVal === "string" || typeof rawVal === "number" ? String(rawVal).trim().toLowerCase() : "";
             if (!VALID_EFFORTS.has(picked)) {
@@ -903,7 +959,12 @@ export function registerGoEffortDshGoNative(
                 notifyChange();
                 return {
                   patch: buildQuotaPanelData(
-                    { runtimeState, summary: safeReadSummary(), cacheWarmthText: safeWarmthText() },
+                    {
+                      runtimeState,
+                      summary: safeReadSummary(),
+                      cacheWarmthText: safeWarmthText(),
+                      activeFamilyKey: safeResolveFamily(scope),
+                    },
                     event.locale,
                   ),
                   toast: clampToast(
@@ -917,7 +978,7 @@ export function registerGoEffortDshGoNative(
               },
             });
           }),
-          refresh: safeSyncAction((_scope, event) =>
+          refresh: safeSyncAction((scope, event) =>
             guard.runGuardedSync({
               actionKey: "quota-refresh",
               requestId: event.requestId,
@@ -927,7 +988,12 @@ export function registerGoEffortDshGoNative(
                 notifyChange();
                 return {
                   patch: buildQuotaPanelData(
-                    { runtimeState, summary: safeReadSummary(), cacheWarmthText: safeWarmthText() },
+                    {
+                      runtimeState,
+                      summary: safeReadSummary(),
+                      cacheWarmthText: safeWarmthText(),
+                      activeFamilyKey: safeResolveFamily(scope),
+                    },
                     event.locale,
                   ),
                   toast: clampToast(t(event.locale, "额度与档位状态已刷新", "Quota refreshed")),

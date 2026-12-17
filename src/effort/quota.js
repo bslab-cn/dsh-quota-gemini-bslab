@@ -455,7 +455,7 @@ export function createQuotaStateBus({
       }
 
       const primary = families.find((f) => f.key === "google") ?? families.find((f) => !f.statusOnly) ?? families[0] ?? null;
-      const compactParts = [];
+      const primaryParts = [];
       const weeklyFirstInCompact = Boolean(
         primary &&
         primary.weekly !== null &&
@@ -464,27 +464,35 @@ export function createQuotaStateBus({
       );
       if (weeklyFirstInCompact) {
         const rw = primary.weeklyReset ? `(${primary.weeklyReset})` : "";
-        compactParts.push(`周 ${primary.weekly}%${rw}`);
+        primaryParts.push(`周 ${primary.weekly}%${rw}`);
         if (primary?.fiveHour !== null && primary?.fiveHour !== undefined) {
           const r5 = primary.fiveHourReset ? `(${primary.fiveHourReset})` : "";
-          compactParts.push(`5h ${primary.fiveHour}%${r5}`);
+          primaryParts.push(`5h ${primary.fiveHour}%${r5}`);
         }
       } else {
         if (primary?.fiveHour !== null && primary?.fiveHour !== undefined) {
           const r5 = primary.fiveHourReset ? `(${primary.fiveHourReset})` : "";
-          compactParts.push(`5h ${primary.fiveHour}%${r5}`);
+          primaryParts.push(`5h ${primary.fiveHour}%${r5}`);
         }
         if (primary?.weekly !== null && primary?.weekly !== undefined) {
           const rw = primary.weeklyReset ? `(${primary.weeklyReset})` : "";
-          compactParts.push(`周 ${primary.weekly}%${rw}`);
+          primaryParts.push(`周 ${primary.weekly}%${rw}`);
         }
       }
       if (primary?.inCooldown) {
-        compactParts.push("冷却中");
+        primaryParts.push("冷却中");
+      }
+      const poolSegments = [];
+      if (primaryParts.length > 0) {
+        poolSegments.push(primaryParts.join(" / "));
       }
       const codexPool = families.find((f) => f.key === "openai" && f.source === "omni");
       if (codexPool && typeof codexPool.weekly === "number") {
-        compactParts.push(`Codex周 ${codexPool.weekly}%`);
+        poolSegments.push(`Codex周 ${codexPool.weekly}%`);
+      }
+      const claudePool = families.find((f) => f.key === "anthropic" && f.source === "omni");
+      if (claudePool && typeof claudePool.weekly === "number") {
+        poolSegments.push(`Claude周 ${claudePool.weekly}%`);
       }
 
       const refreshKey = families
@@ -505,7 +513,7 @@ export function createQuotaStateBus({
         omniPoolCount: omniPools.length,
         degraded,
         primary,
-        compactTag: compactParts.join(" / "),
+        compactTag: poolSegments.join(" | "),
         refreshKey,
         families
       };
