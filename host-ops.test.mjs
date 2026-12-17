@@ -10,7 +10,8 @@ import {
   parseUpdaterFeedYaml,
   extractVersionFromFilename,
   buildDetachedRestartScript,
-  createHostOpsController
+  createHostOpsController,
+  isShutdownInterruptEvent
 } from "./host-ops.js";
 
 test("compareVersions handles rc and stable versions accurately", () => {
@@ -592,6 +593,114 @@ test("live session tracker persists checkpoints for any restart (Cmd+Q/crash) an
     assert.equal(offRes.autoResume.enabled, false);
   } finally {
     boot2.dispose();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("graceful DSH restart (disposed turn/end & agent/error) preserves checkpoint while user cancel clears it", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-graceful-resume-"));
+  const queuePath = path.join(tmpDir, "resume.json");
+  const cfgPath = path.join(tmpDir, "auto-resume.json");
+
+  assert.equal(
+    isShutdownInterruptEvent({ type: "turn/end", data: { reason: { kind: "aborted", reason: { kind: "disposed" } } } }),
+    true
+  );
+  assert.equal(
+    isShutdownInterruptEvent({ type: "turn/end", data: { reason: { kind: "aborted", reason: { kind: "user" } } } }),
+    false
+  );
+  assert.equal(
+    isShutdownInterruptEvent({ type: "turn/end", data: { reason: { kind: "completed" } } }),
+    false
+  );
+  assert.equal(
+    isShutdownInterruptEvent({ type: "agent/error", data: { error: { message: "agent initiator scope is disposed" } } }),
+    true
+  );
+
+  let handler1 = null;
+  const ctx1 = {
+    on(eventName, fn) {
+      if (eventName === "session/event") handler1 = fn;
+      return () => { handler1 = null; };
+    }
+  };
+
+  const boot1 = createHostOpsController({
+    ctx: ctx1,
+    resumeQueuePath: queuePath,
+    autoResumeConfigPath: cfgPath,
+    resumeBootDelayMs: -1,
+    displaySleepPollMs: 0
+  });
+
+  // User cancels sess-user-stop -> must be cleared (not auto-resumed)
+  handler1({ header: { id: "sess-user-stop", cwd: "/tmp/stop" } }, { type: "turn/start" });
+  handler1(
+    { header: { id: "sess-user-stop" } },
+    { type: "turn/end", data: { turn: 1, reason: { kind: "aborted", reason: { kind: "user" } } } }
+  );
+  assert.equal(fs.existsSync(queuePath), false, "user cancel should clear checkpoint");
+
+  // Two active sessions interrupted by DSH graceful shutdown (disposed)
+  handler1({ header: { id: "sess-graceful-1", title: "任务1", cwd: "/tmp/g1" } }, { type: "turn/start" });
+  handler1({ header: { id: "sess-graceful-2", title: "任务2", cwd: "/tmp/g2" } }, { type: "turn/start" });
+  handler1(
+    { header: { id: "sess-graceful-1" } },
+    { type: "turn/end", data: { turn: 2, reason: { kind: "aborted", reason: { kind: "disposed" } } } }
+  );
+  handler1(
+    { header: { id: "sess-graceful-2" } },
+    { type: "agent/error", data: { error: { message: "agent initiator scope is disposed" } } }
+  );
+
+  assert.equal(fs.existsSync(queuePath), true, "graceful shutdown interrupt must preserve resume checkpoint");
+  assert.equal(boot1.getAutoResumeStatus().trackedActiveCount, 2);
+  boot1.dispose();
+
+  // Boot 2 starts and immediately disposes before 6s timer fires (fast back-to-back restart)
+  const boot2 = createHostOpsController({
+    ctx: { on() { return () => {}; } },
+    resumeQueuePath: queuePath,
+    autoResumeConfigPath: cfgPath,
+    resumeBootDelayMs: 6000,
+    displaySleepPollMs: 0
+  });
+  assert.equal(fs.existsSync(queuePath), false, "boot2 claimed checkpoint into memory");
+  boot2.dispose();
+  assert.equal(fs.existsSync(queuePath), true, "boot2 dispose before resume must write checkpoint back to disk");
+
+  // Boot 3 starts and resumes both sessions
+  const resumedIds = [];
+  const boot3 = createHostOpsController({
+    ctx: {
+      on() { return () => {}; },
+      sessionController: {
+        async resolveAgent(sid) {
+          return {
+            agent: {
+              status: "idle",
+              async followup() {
+                resumedIds.push(sid);
+              }
+            }
+          };
+        }
+      }
+    },
+    resumeQueuePath: queuePath,
+    autoResumeConfigPath: cfgPath,
+    resumeBootDelayMs: 5000,
+    displaySleepPollMs: 0
+  });
+
+  try {
+    const report = await boot3.runPendingAutoResume();
+    assert.equal(report.resumedCount, 2);
+    assert.deepEqual(resumedIds.sort(), ["sess-graceful-1", "sess-graceful-2"]);
+  } finally {
+    boot3.dispose();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

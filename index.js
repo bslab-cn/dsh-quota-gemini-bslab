@@ -532,7 +532,15 @@ export function apply(ctx, entryConfig = {}) {
     readQuotaSummary,
     readQuotaSummaryAsync
   };
-  const hostOps = createHostOpsController({ ctx, writeLog });
+  const hasExplicitResumePath = Boolean(entryConfig && typeof entryConfig === "object" && Object.prototype.hasOwnProperty.call(entryConfig, "resumeQueuePath"));
+  const canUseDefaultResumeQueue = Boolean(llmAdapterLoaded && llm && typeof llm.registerAdapter === "function");
+  const hostOps = createHostOpsController({
+    ctx,
+    writeLog,
+    ...(hasExplicitResumePath
+      ? { resumeQueuePath: entryConfig.resumeQueuePath }
+      : (canUseDefaultResumeQueue ? {} : { resumeQueuePath: null }))
+  });
   const nativeBridge = registerGoEffortDshGoNative(ctx, {
     runtimeState,
     hostOps,

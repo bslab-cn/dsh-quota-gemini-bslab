@@ -22,7 +22,7 @@ const DEFAULT_DRAIN_QUIET_MS = 3_000;
 const DEFAULT_DRAIN_MAX_WAIT_MS = 30 * 60_000;
 const DEFAULT_RESUME_TTL_MS = 30 * 60_000;
 const DEFAULT_RESUME_BOOT_DELAY_MS = 6_000;
-const DEFAULT_RESUME_RETRY_DELAYS_MS = [6_000, 12_000];
+const DEFAULT_RESUME_RETRY_DELAYS_MS = [6_000, 12_000, 18_000];
 const DEFAULT_DISPLAY_SLEEP_IDLE_SEC = 180;
 const DEFAULT_DISPLAY_SLEEP_MIN_DISPLAYS = 2;
 const DEFAULT_DISPLAY_SLEEP_MODE = "lock"; // "lock" (keep video signal alive, dock/Studio Display safe) | "sleep" (pmset displaysleepnow)
@@ -397,20 +397,58 @@ function buildResumeUserMessage(text, summary) {
 }
 
 async function resolveSessionAgent(ctx, sessionId) {
+  let lastError = null;
   try {
     const agents = ctx?.get?.("agents") ?? ctx?.agents ?? null;
     const live = agents?.get?.(sessionId);
-    if (live && typeof live.followup === "function") return live;
-  } catch {}
+    if (live && typeof live.followup === "function") return { agent: live, error: null };
+  } catch (err) {
+    lastError = String(err?.message || err);
+  }
   try {
     const ctrl = ctx?.get?.("sessionController") ?? ctx?.sessionController ?? null;
     if (ctrl && typeof ctrl.resolveAgent === "function") {
       const res = await ctrl.resolveAgent(sessionId);
+      if (res && typeof res === "object" && "error" in res && res.error) {
+        lastError = String(res.error?.message || res.error);
+      }
       const ag = res?.agent ?? res;
-      if (ag && typeof ag.followup === "function") return ag;
+      if (ag && typeof ag.followup === "function") return { agent: ag, error: null };
     }
-  } catch {}
-  return null;
+  } catch (err) {
+    lastError = String(err?.message || err);
+  }
+  return { agent: null, error: lastError };
+}
+
+export function isShutdownInterruptEvent(event) {
+  if (!event || typeof event !== "object") return false;
+  const type = String(event.type || "").trim();
+  if (type === "turn/end") {
+    const reason = event.data?.reason ?? event.reason ?? null;
+    if (!reason || typeof reason !== "object") return false;
+    const kind = String(reason.kind ?? "").trim().toLowerCase();
+    const innerKind = String(reason.reason?.kind ?? "").trim().toLowerCase();
+    if (kind === "disposed" || kind === "shutdown" || kind === "process_exit") return true;
+    if (kind === "aborted" && (innerKind === "disposed" || innerKind === "shutdown" || innerKind === "process_exit")) {
+      return true;
+    }
+    return false;
+  }
+  if (type === "agent/error") {
+    const err = event.data?.error ?? event.error ?? null;
+    const msg = typeof err === "string"
+      ? err
+      : String(err?.message ?? err?.reason ?? err?.code ?? err?.kind ?? "").trim();
+    const lower = msg.toLowerCase();
+    return (
+      lower.includes("disposed") ||
+      lower.includes("shutdown") ||
+      lower.includes("aborterror") ||
+      lower.includes("initiator scope is disposed")
+    );
+  }
+  return false;
 }
 
 export function saveRestartResumeCheckpoint(filePath, payload) {
@@ -830,7 +868,20 @@ export function createHostOpsController({
   let pendingBootResumePayload = null;
   let bootResumeAttempt = 0;
   let offLiveSessionTracker = null;
+  let shuttingDown = false;
   let disposed = false;
+
+  const markShuttingDown = () => {
+    shuttingDown = true;
+  };
+  const shutdownSignals = ["SIGTERM", "SIGINT", "disconnect"];
+  if (resumeQueuePath && typeof process?.on === "function") {
+    for (const sig of shutdownSignals) {
+      try {
+        process.on(sig, markShuttingDown);
+      } catch {}
+    }
+  }
 
   // Dual-display auto-sleep state when using DSH Go away from desk
   let displaySleepCfg = loadDisplaySleepConfig(displaySleepConfigPath);
@@ -932,6 +983,7 @@ export function createHostOpsController({
     const mainPid = typeof resolveMainAppPidFn === "function" ? resolveMainAppPidFn({ appPath }) : null;
     const script = buildDetachedRestartScript({ appPath, mainPid });
     if (!dryRun) {
+      shuttingDown = true;
       lastRestartTriggeredAt = now;
       clearPendingRestartState();
       const child = spawnImpl("/bin/sh", ["-c", script], {
@@ -1162,6 +1214,14 @@ export function createHostOpsController({
     }
 
     if (type === "turn/end" || type === "agent/error" || type === "session/deleted") {
+      if (type !== "session/deleted" && (shuttingDown || isShutdownInterruptEvent(event))) {
+        writeLog("host-ops: preserved active resume checkpoint during shutdown interrupt", {
+          sessionId,
+          type,
+          shuttingDown
+        });
+        return;
+      }
       if (liveActiveSessions.delete(sessionId)) {
         persistLiveActiveSessions();
       }
@@ -1253,9 +1313,14 @@ export function createHostOpsController({
     for (const item of payload.sessions) {
       if (disposed) break;
       try {
-        const agent = await resolveSessionAgent(ctx, item.sessionId);
+        const resolved = await resolveSessionAgent(ctx, item.sessionId);
+        const agent = resolved?.agent ?? null;
         if (!agent || typeof agent.followup !== "function") {
-          skipped.push({ sessionId: item.sessionId, reason: "agent_unavailable" });
+          skipped.push({
+            sessionId: item.sessionId,
+            reason: "agent_unavailable",
+            ...(resolved?.error ? { detail: resolved.error } : {})
+          });
           retryable.push(item);
           continue;
         }
@@ -1865,9 +1930,27 @@ export function createHostOpsController({
   }
 
   function dispose() {
+    shuttingDown = true;
     disposed = true;
     inFlightUpdateCheck = null;
     clearPendingRestartState();
+    if (resumeQueuePath && typeof process?.off === "function") {
+      for (const sig of shutdownSignals) {
+        try {
+          process.off(sig, markShuttingDown);
+        } catch {}
+      }
+    }
+    // 若本代尚有未完成续跑的上一代断点（例如启动不到 6 秒就再次重启），写回磁盘防止丢失
+    if (resumeQueuePath && autoResumeCfg.enabled && pendingBootResumePayload?.sessions?.length > 0 && !fs.existsSync(resumeQueuePath)) {
+      const now = nowFn();
+      if (typeof pendingBootResumePayload.expiresAt !== "number" || now <= pendingBootResumePayload.expiresAt) {
+        saveRestartResumeCheckpoint(resumeQueuePath, {
+          ...pendingBootResumePayload,
+          prevBootId: bootId
+        });
+      }
+    }
     if (typeof offLiveSessionTracker === "function") {
       try {
         offLiveSessionTracker();
