@@ -494,6 +494,7 @@ function installSmartEffortLlmStreamHook(ctx, cfg, runtimeState, logFn = () => {
 
 function normalizeConfig(raw = {}) {
   const enabled = raw.enabled !== false && raw.enabled !== "false";
+  const registerDirectProvider = raw.registerDirectProvider !== false && raw.registerDirectProvider !== "false";
   const providerId = typeof raw.providerId === "string" && raw.providerId.trim()
     ? raw.providerId.trim()
     : DEFAULT_PROVIDER_ID;
@@ -520,6 +521,7 @@ function normalizeConfig(raw = {}) {
     : DEFAULT_MD_ROOTS;
   return {
     enabled,
+    registerDirectProvider,
     providerId,
     providerName,
     sourceProviders,
@@ -675,15 +677,21 @@ export function apply(ctx, entryConfig = {}) {
     }
   }
 
-  const adapter = createEffortDirectAdapter(llm, rawListModels, cfg, runtimeState, writeLog);
+  const adapter = cfg.registerDirectProvider
+    ? createEffortDirectAdapter(llm, rawListModels, cfg, runtimeState, writeLog)
+    : null;
   let handle = null;
-  try {
-    handle = llm.registerAdapter([cfg.providerId], adapter);
-    writeLog("registerAdapter succeeded", { providerId: cfg.providerId });
-  } catch (err) {
-    writeLog("registerAdapter failed", String(err));
-    restoreListModels?.();
-    return;
+  if (cfg.registerDirectProvider && adapter) {
+    try {
+      handle = llm.registerAdapter([cfg.providerId], adapter);
+      writeLog("registerAdapter succeeded", { providerId: cfg.providerId });
+    } catch (err) {
+      writeLog("registerAdapter failed", String(err));
+      restoreListModels?.();
+      return;
+    }
+  } else {
+    writeLog("direct provider group disabled by config (registerDirectProvider=false)");
   }
 
   // Watch pool.json and omni-link quotas.json for real quota percentage / coarse bucket / cooldown changes.
@@ -698,16 +706,18 @@ export function apply(ctx, entryConfig = {}) {
       if (!nextKey || nextKey === lastRefreshKey) return;
       lastRefreshKey = nextKey;
       writeLog("quota state updated, refreshing provider group", { compactTag: summary.compactTag, refreshKey: nextKey });
-      try {
-        if (typeof handle?.replace === "function") {
-          handle.replace([cfg.providerId]);
-        } else {
-          if (typeof handle === "function") handle();
-          else if (typeof handle?.dispose === "function") handle.dispose();
-          handle = llm.registerAdapter([cfg.providerId], adapter);
+      if (cfg.registerDirectProvider && adapter) {
+        try {
+          if (typeof handle?.replace === "function") {
+            handle.replace([cfg.providerId]);
+          } else {
+            if (typeof handle === "function") handle();
+            else if (typeof handle?.dispose === "function") handle.dispose();
+            handle = llm.registerAdapter([cfg.providerId], adapter);
+          }
+        } catch (err) {
+          writeLog("refresh adapter on quota change failed", String(err));
         }
-      } catch (err) {
-        writeLog("refresh adapter on quota change failed", String(err));
       }
       try {
         ctx.emit?.("llm/providers-changed");
