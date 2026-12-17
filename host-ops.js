@@ -23,10 +23,10 @@ const DEFAULT_DRAIN_MAX_WAIT_MS = 30 * 60_000;
 const DEFAULT_RESUME_TTL_MS = 30 * 60_000;
 const DEFAULT_RESUME_BOOT_DELAY_MS = 6_000;
 const DEFAULT_RESUME_RETRY_DELAYS_MS = [6_000, 12_000, 18_000];
-const DEFAULT_DISPLAY_SLEEP_IDLE_SEC = 180;
-const DEFAULT_DISPLAY_SLEEP_MIN_DISPLAYS = 2;
+const DEFAULT_DISPLAY_SLEEP_IDLE_SEC = 45 * 60;
+const DEFAULT_DISPLAY_SLEEP_MIN_DISPLAYS = 1;
 const DEFAULT_DISPLAY_SLEEP_MODE = "lock"; // "lock" (keep video signal alive, dock/Studio Display safe) | "sleep" (pmset displaysleepnow)
-const DEFAULT_DISPLAY_SLEEP_POLL_MS = 15_000;
+const DEFAULT_DISPLAY_SLEEP_POLL_MS = 30_000;
 const DEFAULT_DISPLAY_SLEEP_COOLDOWN_MS = 60_000;
 const DEFAULT_DSH_GO_ACTIVITY_TTL_MS = 10 * 60_000;
 const HOST_OPS_RESUME_SOURCE_KIND = "plugin:dsh-go-effort-resume";
@@ -631,6 +631,34 @@ export async function probeMacHidIdleSec() {
   }
 }
 
+export async function probeMacRemoteDesktopActive() {
+  if (process.platform !== "darwin") return { active: false, reason: null };
+  try {
+    const out = await execFileText("/usr/bin/pmset", ["-g", "assertions"], 3000);
+    if (/UURemoteServer.*UURemote Disable Display Sleep/i.test(out)) {
+      return { active: true, reason: "UURemote" };
+    }
+    if (/(?:screensharingd|AppleVNCServer|RustDesk|DeskIn|ToDesk).*(?:PreventUserIdleDisplaySleep|NoDisplaySleepAssertion)/i.test(out)) {
+      return { active: true, reason: "RemoteDesktop" };
+    }
+    return { active: false, reason: null };
+  } catch {
+    return { active: false, reason: null };
+  }
+}
+
+export async function triggerMacDisplayWakeNow() {
+  if (process.platform !== "darwin") {
+    return { ok: false, action: "wake-display", message: "仅支持 macOS 宿主机亮屏唤醒。" };
+  }
+  try {
+    await execFileText("/usr/bin/caffeinate", ["-u", "-t", "2"], 4000);
+    return { ok: true, action: "wake-display", message: "已唤醒电脑屏幕亮屏。" };
+  } catch (err) {
+    return { ok: false, action: "wake-display", message: `唤醒屏幕失败：${String(err?.message || err)}` };
+  }
+}
+
 export async function triggerMacScreenLockNow() {
   if (process.platform !== "darwin") {
     return { ok: false, mode: "lock", message: "仅支持 macOS 宿主机锁屏。" };
@@ -849,7 +877,9 @@ export function createHostOpsController({
   dshGoActivityTtlMs = DEFAULT_DSH_GO_ACTIVITY_TTL_MS,
   probeDisplayStateFn = probeMacDisplayState,
   probeHidIdleSecFn = probeMacHidIdleSec,
+  probeRemoteDesktopActiveFn = probeMacRemoteDesktopActive,
   sleepDisplaysFn = triggerMacDisplaySleepNow,
+  wakeDisplaysFn = triggerMacDisplayWakeNow,
   resolveMainAppPidFn = resolveMainAppPid
 } = {}) {
   const bootId = crypto.randomBytes(6).toString("hex");
@@ -883,7 +913,7 @@ export function createHostOpsController({
     }
   }
 
-  // Dual-display auto-sleep state when using DSH Go away from desk
+  // Display guard / auto-fallback state (45m idle + remote-desktop aware)
   let displaySleepCfg = loadDisplaySleepConfig(displaySleepConfigPath);
   let activeDshGoSessions = 0;
   let lastDshGoActivityAt = 0;
@@ -891,6 +921,7 @@ export function createHostOpsController({
   let lastDisplaySleepReason = null;
   let lastDisplayProbe = null;
   let lastHidIdleSec = null;
+  let lastRemoteDesktop = { active: false, reason: null };
   let displaySleepEvalPromise = null;
   let displaySleepTimer = null;
 
@@ -1398,7 +1429,9 @@ export function createHostOpsController({
       anyAwake: lastDisplayProbe?.ok ? lastDisplayProbe.anyAwake : null,
       screenLocked: lastDisplayProbe?.ok ? Boolean(lastDisplayProbe.screenLocked) : null,
       displays: lastDisplayProbe?.ok ? lastDisplayProbe.displays : [],
-      hidIdleSec: lastHidIdleSec !== null ? Math.round(lastHidIdleSec) : null
+      hidIdleSec: lastHidIdleSec !== null ? Math.round(lastHidIdleSec) : null,
+      remoteDesktopActive: Boolean(lastRemoteDesktop?.active),
+      remoteDesktopReason: lastRemoteDesktop?.reason || null
     };
   }
 
@@ -1428,11 +1461,9 @@ export function createHostOpsController({
       displaySleep: getDisplaySleepStatus(),
       message: nextEnabled
         ? isLockMode
-          ? `已开启「双屏自动锁屏」（使用 DSH Go 且主副双屏连在一起、键鼠空闲满 ${mins} 分钟时仅锁屏不断信号，防止扩展坞/外接屏睡死）。`
-          : `已开启「双屏自动息屏」（使用 DSH Go 且主副双屏连在一起、键鼠空闲满 ${mins} 分钟时自动仅息屏，后台照常运行）。`
-        : isLockMode
-          ? "已关闭「双屏自动锁屏」，电脑屏幕将保持不自动锁屏。"
-          : "已关闭「双屏自动息屏」，电脑屏幕将保持常亮。"
+          ? `已开启「${mins} 分钟无操作自动兜底（安全锁屏不断信号，自动避让 UU 远程等远程桌面）」。`
+          : `已开启「${mins} 分钟无操作自动兜底息屏（自动避让 UU 远程等远程桌面，后台照常运行）」。`
+        : "已关闭后台自动息屏/锁屏兜底，仅响应你的手动指令或按钮。"
     };
   }
 
@@ -1479,53 +1510,86 @@ export function createHostOpsController({
     };
   }
 
+  async function triggerDisplayWake({ reason = "manual", manual = true } = {}) {
+    const res = await wakeDisplaysFn();
+    if (res?.ok) {
+      if (lastDisplayProbe?.ok) {
+        lastDisplayProbe = {
+          ...lastDisplayProbe,
+          anyAwake: true,
+          displays: lastDisplayProbe.displays.map((d) => ({ ...d, asleep: false }))
+        };
+      }
+      writeLog("host-ops: display wake executed", { reason, manual });
+    } else {
+      writeLog("host-ops: display wake failed", { reason, manual, error: res?.message || "unknown" });
+    }
+    return {
+      ok: Boolean(res?.ok),
+      action: "wake-display",
+      reason,
+      manual,
+      displaySleep: getDisplaySleepStatus(),
+      message: res?.message || (res?.ok ? "已唤醒电脑屏幕亮屏。" : "唤醒屏幕失败。")
+    };
+  }
+
   async function evaluateAutoDisplaySleep({ forceProbe = false } = {}) {
     if (disposed) return { triggered: false, reason: "disposed" };
     if (displaySleepEvalPromise) return displaySleepEvalPromise;
     const now = nowFn();
     if (!forceProbe) {
       if (!displaySleepCfg.enabled) return { triggered: false, reason: "disabled" };
-      if (!isDshGoActive(now)) return { triggered: false, reason: "dsh_go_inactive" };
       if (lastDisplaySleepAt > 0 && now - lastDisplaySleepAt < displaySleepCooldownMs) {
         return { triggered: false, reason: "cooldown" };
       }
     }
 
     const task = (async () => {
-      const [probe, idleSec] = await Promise.all([probeDisplayStateFn(), probeHidIdleSecFn()]);
+      const [probe, idleSec, remoteDesktop] = await Promise.all([
+        probeDisplayStateFn(),
+        probeHidIdleSecFn(),
+        Promise.resolve(probeRemoteDesktopActiveFn()).catch(() => ({ active: false, reason: null }))
+      ]);
       lastDisplayProbe = probe;
       lastHidIdleSec = idleSec;
+      lastRemoteDesktop = remoteDesktop && typeof remoteDesktop === "object"
+        ? { active: Boolean(remoteDesktop.active), reason: remoteDesktop.reason || null }
+        : { active: Boolean(remoteDesktop), reason: remoteDesktop ? "RemoteDesktop" : null };
 
       const mode = normalizeDisplaySleepMode(displaySleepCfg.mode);
-      if (!displaySleepCfg.enabled) return { triggered: false, reason: "disabled", probe, idleSec };
-      if (!isDshGoActive(nowFn())) return { triggered: false, reason: "dsh_go_inactive", probe, idleSec };
-      if (!probe?.ok) return { triggered: false, reason: "probe_failed", probe, idleSec };
+      if (!displaySleepCfg.enabled) return { triggered: false, reason: "disabled", probe, idleSec, remoteDesktop: lastRemoteDesktop };
+      if (lastRemoteDesktop.active) {
+        return { triggered: false, reason: "remote_desktop_active", probe, idleSec, remoteDesktop: lastRemoteDesktop };
+      }
+      if (!probe?.ok) return { triggered: false, reason: "probe_failed", probe, idleSec, remoteDesktop: lastRemoteDesktop };
       if (probe.count < displaySleepCfg.minDisplayCount) {
-        return { triggered: false, reason: "single_display", probe, idleSec };
+        return { triggered: false, reason: "single_display", probe, idleSec, remoteDesktop: lastRemoteDesktop };
       }
       if (mode === "lock") {
         if (probe.screenLocked) {
-          return { triggered: false, reason: "already_locked", probe, idleSec };
+          return { triggered: false, reason: "already_locked", probe, idleSec, remoteDesktop: lastRemoteDesktop };
         }
         if (!probe.anyAwake) {
-          return { triggered: false, reason: "already_asleep", probe, idleSec };
+          return { triggered: false, reason: "already_asleep", probe, idleSec, remoteDesktop: lastRemoteDesktop };
         }
       } else if (!probe.anyAwake) {
-        return { triggered: false, reason: "already_asleep", probe, idleSec };
+        return { triggered: false, reason: "already_asleep", probe, idleSec, remoteDesktop: lastRemoteDesktop };
       }
       if (idleSec === null || idleSec < displaySleepCfg.idleThresholdSec) {
-        return { triggered: false, reason: "user_active_at_desk", probe, idleSec };
+        return { triggered: false, reason: "user_active_at_desk", probe, idleSec, remoteDesktop: lastRemoteDesktop };
       }
       if (lastDisplaySleepAt > 0 && nowFn() - lastDisplaySleepAt < displaySleepCooldownMs) {
-        return { triggered: false, reason: "cooldown", probe, idleSec };
+        return { triggered: false, reason: "cooldown", probe, idleSec, remoteDesktop: lastRemoteDesktop };
       }
 
-      const sleepRes = await triggerDisplaySleep({ reason: "dsh-go-dual-display-idle", manual: false, mode });
+      const sleepRes = await triggerDisplaySleep({ reason: "idle-fallback-guard", manual: false, mode });
       return {
         triggered: Boolean(sleepRes.ok),
         reason: sleepRes.ok ? (mode === "lock" ? "locked" : "slept") : "sleep_failed",
         probe,
         idleSec,
+        remoteDesktop: lastRemoteDesktop,
         sleepRes
       };
     })().finally(() => {
@@ -1562,7 +1626,7 @@ export function createHostOpsController({
 
   if (displaySleepPollMs > 0) {
     displaySleepTimer = setInterval(() => {
-      if (displaySleepCfg.enabled && isDshGoActive()) {
+      if (displaySleepCfg.enabled) {
         void evaluateAutoDisplaySleep();
       }
     }, Math.max(1_000, displaySleepPollMs));
@@ -1624,9 +1688,16 @@ export function createHostOpsController({
 
     const now = nowFn();
     try {
-      const [probe, idleSec] = await Promise.all([probeDisplayStateFn(), probeHidIdleSecFn()]);
+      const [probe, idleSec, remoteDesktop] = await Promise.all([
+        probeDisplayStateFn(),
+        probeHidIdleSecFn(),
+        Promise.resolve(probeRemoteDesktopActiveFn()).catch(() => ({ active: false, reason: null }))
+      ]);
       lastDisplayProbe = probe;
       lastHidIdleSec = idleSec;
+      lastRemoteDesktop = remoteDesktop && typeof remoteDesktop === "object"
+        ? { active: Boolean(remoteDesktop.active), reason: remoteDesktop.reason || null }
+        : { active: Boolean(remoteDesktop), reason: remoteDesktop ? "RemoteDesktop" : null };
     } catch {}
     return {
       ok: true,
@@ -1783,12 +1854,40 @@ export function createHostOpsController({
           const result = triggerUiReload(String(body?.reason ?? "dsh-go"));
           return sendJson(res, 200, result);
         }
-        if (action === "sleep-display" || action === "sleep" || action === "lock" || action === "lock-screen") {
+        if (action === "sleep-display" || action === "sleep" || action === "screen-off" || action === "lock" || action === "lock-screen") {
           const result = await triggerDisplaySleep({
             reason: String(body?.reason ?? "http"),
             manual: true,
-            mode: body?.mode ?? (action === "lock" || action === "lock-screen" ? "lock" : displaySleepCfg.mode)
+            mode:
+              body?.mode ??
+              (action === "lock" || action === "lock-screen"
+                ? "lock"
+                : action === "screen-off"
+                  ? "sleep"
+                  : displaySleepCfg.mode)
           });
+          return sendJson(res, result.ok ? 200 : 500, result);
+        }
+        if (action === "wake-display" || action === "wake" || action === "screen-on") {
+          const result = await triggerDisplayWake({
+            reason: String(body?.reason ?? "http"),
+            manual: true
+          });
+          return sendJson(res, result.ok ? 200 : 500, result);
+        }
+        if (action === "toggle-display" || action === "toggle-screen") {
+          try {
+            const probe = await probeDisplayStateFn();
+            if (probe?.ok) lastDisplayProbe = probe;
+          } catch {}
+          const isAsleep = lastDisplayProbe?.ok && lastDisplayProbe.anyAwake === false;
+          const result = isAsleep
+            ? await triggerDisplayWake({ reason: String(body?.reason ?? "http-toggle"), manual: true })
+            : await triggerDisplaySleep({
+                reason: String(body?.reason ?? "http-toggle"),
+                manual: true,
+                mode: body?.mode ?? "sleep"
+              });
           return sendJson(res, result.ok ? 200 : 500, result);
         }
         if (action === "auto-sleep" || action === "toggle-auto-sleep") {
@@ -1841,17 +1940,56 @@ export function createHostOpsController({
       const res = triggerUiReload("slash-command");
       return { kind: "success", text: res.message };
     }
-    if (sub === "sleep" || sub === "sleep-display" || sub === "screen-off" || sub === "lock" || sub === "lock-screen") {
-      const requestedMode = sub === "lock" || sub === "lock-screen" ? "lock" : displaySleepCfg.mode;
-      const res = await triggerDisplaySleep({ reason: "slash-command", manual: true, mode: requestedMode });
+    if (sub === "sleep" || sub === "sleep-display" || sub === "screen-off" || sub === "息屏" || sub === "关屏") {
+      const argMode = parts[1] === "lock" || parts[1] === "锁屏" ? "lock" : "sleep";
+      const res = await triggerDisplaySleep({ reason: "slash-command", manual: true, mode: argMode });
       return { kind: res.ok ? "success" : "error", text: res.message };
+    }
+    if (sub === "lock" || sub === "lock-screen" || sub === "锁屏") {
+      const res = await triggerDisplaySleep({ reason: "slash-command", manual: true, mode: "lock" });
+      return { kind: res.ok ? "success" : "error", text: res.message };
+    }
+    if (sub === "wake" || sub === "wake-display" || sub === "screen-on" || sub === "亮屏" || sub === "开屏") {
+      const res = await triggerDisplayWake({ reason: "slash-command", manual: true });
+      return { kind: res.ok ? "success" : "error", text: res.message };
+    }
+    if (sub === "toggle-screen" || sub === "toggle-display") {
+      try {
+        const probe = await probeDisplayStateFn();
+        if (probe?.ok) lastDisplayProbe = probe;
+      } catch {}
+      const isAsleep = lastDisplayProbe?.ok && lastDisplayProbe.anyAwake === false;
+      const res = isAsleep
+        ? await triggerDisplayWake({ reason: "slash-toggle", manual: true })
+        : await triggerDisplaySleep({ reason: "slash-toggle", manual: true, mode: "sleep" });
+      return { kind: res.ok ? "success" : "error", text: res.message };
+    }
+    if (sub === "screen-status") {
+      try {
+        const [probe, idleSec, remoteDesktop] = await Promise.all([
+          probeDisplayStateFn(),
+          probeHidIdleSecFn(),
+          Promise.resolve(probeRemoteDesktopActiveFn()).catch(() => ({ active: false, reason: null }))
+        ]);
+        lastDisplayProbe = probe;
+        lastHidIdleSec = idleSec;
+        lastRemoteDesktop = remoteDesktop && typeof remoteDesktop === "object"
+          ? { active: Boolean(remoteDesktop.active), reason: remoteDesktop.reason || null }
+          : { active: Boolean(remoteDesktop), reason: remoteDesktop ? "RemoteDesktop" : null };
+      } catch {}
+      return { kind: "success", text: JSON.stringify({ ok: true, displaySleep: getDisplaySleepStatus() }) };
     }
     if (sub === "auto-sleep" || sub === "autosleep") {
       const arg = parts[1] || "";
       let nextEnabled = !displaySleepCfg.enabled;
+      let nextIdleSec;
       if (arg === "on" || arg === "enable" || arg === "1" || arg === "true") nextEnabled = true;
       else if (arg === "off" || arg === "disable" || arg === "0" || arg === "false") nextEnabled = false;
-      const res = setAutoDisplaySleep(nextEnabled);
+      else if (/^\d+$/.test(arg)) {
+        nextEnabled = true;
+        nextIdleSec = Math.max(1, Number(arg)) * 60;
+      }
+      const res = setAutoDisplaySleep(nextEnabled, nextIdleSec !== undefined ? { idleThresholdSec: nextIdleSec } : {});
       return { kind: "success", text: res.message };
     }
     if (sub === "auto-resume" || sub === "autoresume") {
@@ -1898,14 +2036,16 @@ export function createHostOpsController({
           : "无待安装新包"
       }`,
       `- 活跃任务：${st.activeSessions?.count || 0} 个 · 在线桌面窗口：${st.connectedUiClients} 个`,
-      `- 双屏保护：${
+      `- 屏幕保护：${
         st.displaySleep?.enabled
-          ? `${st.displaySleep.mode === "lock" ? "自动锁屏（不断信号）" : "自动息屏"}已开（双屏+键鼠空闲 ${Math.round((st.displaySleep.idleThresholdSec || 180) / 60)} 分钟）`
-          : `${st.displaySleep?.mode === "lock" ? "自动锁屏" : "自动息屏"}已关`
+          ? `${st.displaySleep.mode === "lock" ? "自动兜底锁屏（不断信号）" : "自动兜底息屏"}已开（空闲 ${Math.round((st.displaySleep.idleThresholdSec || 2700) / 60)} 分钟 · 避让远程桌面）`
+          : "后台自动兜底已关（仅手动控制）"
+      }${
+        st.displaySleep?.remoteDesktopActive ? ` · 远程桌面(${st.displaySleep.remoteDesktopReason || "活跃"})避让中` : ""
       }${
         st.displaySleep?.displayCount !== null && st.displaySleep?.displayCount !== undefined
           ? ` · 当前 ${st.displaySleep.displayCount} 块屏（${
-              st.displaySleep.screenLocked ? "已锁屏" : st.displaySleep.anyAwake ? "亮屏" : "已息屏"
+              st.displaySleep.anyAwake === false ? "已息屏" : st.displaySleep.screenLocked ? "已锁屏" : "亮屏"
             }）`
           : ""
       }`,
@@ -1924,7 +2064,7 @@ export function createHostOpsController({
       lines.push(`- 🔁 上次重启自动续跑：已自动唤醒 ${st.lastResumeReport.resumedCount} 个会话`);
     }
     lines.push(
-      `- 可用命令：\`/dsh-host status\`（查状态）、\`/dsh-host reload\`（0打断刷界面）、\`/dsh-host sleep\`（仅息屏后台运行）、\`/dsh-host auto-sleep on|off\`（自动息屏开关）、\`/dsh-host auto-resume on|off\`（重启自动续跑开关）、\`/dsh-host restart wait\`（等任务完自动重启）、\`/dsh-host restart force\`（立刻重启并自动续跑）、\`/dsh-host cancel\`（取消排队）`
+      `- 可用命令：\`/dsh-host status\`（查状态）、\`/息屏\` / \`/dsh-host sleep\`（立即息屏）、\`/亮屏\` / \`/dsh-host wake\`（立即亮屏）、\`/dsh-host lock\`（安全锁屏不断信号）、\`/dsh-host auto-sleep on|off|45\`（自动兜底开关/分钟数）、\`/dsh-host reload\`（0打断刷界面）、\`/dsh-host restart wait|force\`（重启）、\`/dsh-host cancel\`（取消排队）`
     );
     return { kind: "success", text: lines.join("\n") };
   }
@@ -1989,6 +2129,7 @@ export function createHostOpsController({
     getDisplaySleepStatus,
     setAutoDisplaySleep,
     triggerDisplaySleep,
+    triggerDisplayWake,
     evaluateAutoDisplaySleep,
     handleReloadStream,
     handleHttpRequest,

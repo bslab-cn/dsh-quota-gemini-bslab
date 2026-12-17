@@ -877,12 +877,41 @@ export function apply(ctx, entryConfig = {}) {
       registeredCmds.push("/compact");
     }
 
-    // Host maintenance slash command (/dsh-host status | reload | restart wait | restart force | cancel)
+    // Host maintenance slash command (/dsh-host status | sleep | wake | lock | auto-sleep | reload | restart wait | restart force | cancel)
     safeRegister({
       name: "dsh-host",
-      description: "查看电脑端更新、0打断刷界面、等任务完后自动重启、强重启自动续跑或取消排队",
-      input: { hint: "[status | reload | restart wait | restart force | cancel]" },
+      description: "电脑端屏幕控制（息屏/亮屏/锁屏/45分钟自动兜底）、查更新、0打断刷界面与安全重启",
+      input: { hint: "[status | sleep | wake | lock | auto-sleep on|off|45 | reload | restart wait]" },
       handler: (invocation) => hostOps.handleSlashCommand(invocation)
+    });
+
+    const sleepScreenHandler = async () => {
+      const res = await hostOps.triggerDisplaySleep({ reason: "slash-quick-sleep", manual: true, mode: "sleep" });
+      return { kind: res.ok ? "success" : "error", text: res.message };
+    };
+    const wakeScreenHandler = async () => {
+      const res = await hostOps.triggerDisplayWake({ reason: "slash-quick-wake", manual: true });
+      return { kind: res.ok ? "success" : "error", text: res.message };
+    };
+    safeRegister({
+      name: "screen-off",
+      description: "立即将电脑屏幕息屏（后台任务与网络继续运行）",
+      handler: sleepScreenHandler
+    });
+    safeRegister({
+      name: "screen-on",
+      description: "立即唤醒电脑屏幕亮屏",
+      handler: wakeScreenHandler
+    });
+    safeRegister({
+      name: "息屏",
+      description: "立即将电脑屏幕息屏（后台任务与网络继续运行）",
+      handler: sleepScreenHandler
+    });
+    safeRegister({
+      name: "亮屏",
+      description: "立即唤醒电脑屏幕亮屏",
+      handler: wakeScreenHandler
     });
 
     // Freefall remote screen RPC command (works over remote-relay LAN/P2P/5G, SSH, and local)
@@ -910,7 +939,7 @@ export function apply(ctx, entryConfig = {}) {
         }
       }
     });
-    registeredCmds.push("/dsh-host");
+    registeredCmds.push("/dsh-host", "/screen-off", "/screen-on", "/息屏", "/亮屏");
 
     writeLog("commands registered", { registeredCmds, hasNativeCompact: hasCompact });
   } else {
