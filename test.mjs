@@ -147,7 +147,10 @@ test("expands models with pinning, enriches catalog, registers commands, and for
       register(def) {
         registeredCommands.set(def.name, def);
         return () => registeredCommands.delete(def.name);
-      }
+      },
+      // Mirrors DSH: list() carries handler-less descriptors, find(agent, name) the definition.
+      list: () => [...registeredCommands.keys()].map((name) => ({ name, description: "" })),
+      find: (agent, name) => (agent?.id === "agent-1" ? registeredCommands.get(name) : undefined)
     },
     effect(fn) {
       disposeFn = fn();
@@ -187,6 +190,17 @@ test("expands models with pinning, enriches catalog, registers commands, and for
   const statusRes = await registeredCommands.get("go-status").handler({ rawInput: "" });
   assert.equal(statusRes.kind, "success");
   assert.match(statusRes.text, /已展开 \*\*4\*\* 个思考档位项/);
+
+  // /compact bridge resolves /acompact through find(agent, name), not list().
+  assert.ok(registeredCommands.has("compact"), "/compact bridge should register when native compact is absent");
+  let acompactInvocation = null;
+  registeredCommands.set("acompact", { name: "acompact", handler: (inv) => { acompactInvocation = inv; return { kind: "success", text: "agy compacted" }; } });
+  const agent = { id: "agent-1" };
+  const compactRes = await registeredCommands.get("compact").handler(Object.freeze({ agent, rawInput: " 保留配置 " }));
+  assert.equal(compactRes.kind, "success");
+  assert.equal(acompactInvocation.agent, agent);
+  assert.equal(acompactInvocation.rawInput, "保留配置");
+  registeredCommands.delete("acompact");
 
   disposeFn();
   assert.equal(registeredAdapter, null);

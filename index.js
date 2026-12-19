@@ -959,7 +959,6 @@ export function apply(ctx, entryConfig = {}) {
     // Bridge /compact to /acompact or /acp if native /compact was disabled (e.g. by billion-context).
     const hasCompact = (() => {
       try {
-        if (commandsSvc.get?.("compact")) return true;
         const list = typeof commandsSvc.list === "function" ? commandsSvc.list() : [];
         return Array.isArray(list) && list.some((c) => c?.name === "compact");
       } catch {
@@ -973,28 +972,14 @@ export function apply(ctx, entryConfig = {}) {
         description: "压缩上下文（自动桥接至 /acompact 或 /acp）",
         input: { hint: "[可选保留焦点]" },
         handler: async (invocation) => {
-          const rawInput = String(invocation?.rawInput ?? invocation?.input ?? "").trim();
+          const rawInput = String(invocation?.rawInput ?? "").trim();
+          // list() yields handler-less descriptors; find(agent, name) returns the
+          // runnable definition visible to the invoking agent.
           for (const target of ["acompact", "acp"]) {
-            let cmd = null;
-            try { cmd = commandsSvc.get?.(target) ?? null; } catch {}
-            if (!cmd && typeof commandsSvc.list === "function") {
-              try { cmd = commandsSvc.list().find((c) => c?.name === target) ?? null; } catch {}
-            }
-            if (cmd && typeof cmd.handler === "function") {
-              return await cmd.handler({ ...invocation, name: target, rawInput, input: rawInput });
-            }
-          }
-          if (typeof commandsSvc.execute === "function") {
-            for (const target of ["acompact", "acp"]) {
-              try {
-                const res = await commandsSvc.execute({
-                  ...invocation,
-                  name: target,
-                  line: rawInput ? `/${target} ${rawInput}` : `/${target}`,
-                  rawInput
-                });
-                if (res && res.kind !== "error") return res;
-              } catch {}
+            let def;
+            try { def = commandsSvc.find?.(invocation?.agent, target); } catch {}
+            if (typeof def?.handler === "function") {
+              return await def.handler({ ...invocation, rawInput });
             }
           }
           return { kind: "error", text: "未检测到可用的压缩指令（/acompact 或 /acp）。" };
