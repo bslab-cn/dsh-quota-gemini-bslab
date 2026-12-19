@@ -3714,6 +3714,75 @@ test("HTTP 路由强制通过 DSH connection 准入校验（requestRejection / a
   for (const d of disposers) d();
 });
 
+test("关闭直选时原目录按独立池显示额度，托盘按各池采集时间择新并通知刷新", (t) => {
+  // 在独立 HOME 下加载插件，覆盖默认路径和 macOS 真实 plutil，不读写用户池。
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "dge-catalog-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  execFileSync(process.execPath, ["--input-type=module", "-e", `
+    import assert from 'node:assert/strict';
+    import fs from 'node:fs';
+    import path from 'node:path';
+    import { apply, readAgyPoolQuotaSummary } from './index.js';
+    import { DEFAULT_OMNI_QUOTA_PATH as omni, TRAY_QUOTA_PATH as tray } from './src/effort/quota.js';
+    assert.equal(omni, path.join(process.env.HOME, '.dsh', 'omni-link', 'quotas.json'));
+    if (tray) assert.equal(path.dirname(tray), path.join(process.env.HOME, 'Library', 'Preferences'));
+    const now = Date.now();
+    const pools = {
+      codex: { key: 'codex', family: 'openai', weekly: 63, updatedAt: new Date(now - 1000) },
+      'claude-code': { key: 'claude-code', family: 'anthropic', fiveHour: 81, weekly: 83, updatedAt: new Date(now - 4*3600000) }
+    };
+    fs.mkdirSync(path.dirname(omni), { recursive: true });
+    const save = () => fs.writeFileSync(omni, JSON.stringify({pools}));
+    save();
+    const updateTray = (age, used) => {
+      const data = (bucket) => Buffer.from(JSON.stringify({fetchedAt: (now-age)/1000-978307200, bucket})).toString('base64');
+      const week = { windowDurationMins: 10080, usedPercent: 21 };
+      fs.writeFileSync(tray, '<plist version="1.0"><dict><key>lastQuotaSnapshot</key><data>' + data({primary: week}) +
+        '</data><key>lastClaudeSnapshot</key><data>' + data({primary: week, secondary: {windowDurationMins: 300, usedPercent: used}}) + '</data></dict></plist>');
+    };
+    if (tray) {
+      fs.mkdirSync(path.dirname(tray), {recursive:true});
+      updateTray(3*3600000, 90);
+      assert.equal(readAgyPoolQuotaSummary().families.find(f => f.key === 'anthropic').fiveHour, 81);
+      updateTray(60000, 49);
+    }
+    const rows = [{id:'openai-codex',name:'Codex 直连'}, {id:'anthropic',name:'Claude 直连'}, {id:'antigravity',name:'AGY (周 3%)'}];
+    const original = () => rows;
+    let registered = 0;
+    const llm = {listProviders:original, registerAdapter(){registered++}};
+    const cleanups = [];
+    let notify;
+    const changed = new Promise(resolve => {notify = resolve});
+    const ctx = {llm, effect(fn){cleanups.push(fn())}, emit(event){if(event==='llm/adapters-updated')notify()}};
+    const cfg = {registerDirectProvider:false, resumeQueuePath:null, sourceProviders:rows.map(p => p.id)};
+    apply(ctx, cfg);
+    const labels = () => llm.listProviders().map(p => p.name);
+    const expected = ['Codex 直连 (周 63%)', tray ? 'Claude 直连 (5h 51% · 周 79%)' : 'Claude 直连 (5h 81% · 周 83%)', rows[2].name];
+    assert.deepEqual(labels(), expected);
+    assert.deepEqual(labels(), expected);
+    assert.equal(rows[0].name, 'Codex 直连');
+    const timeout = setTimeout(() => assert.fail('未通知刷新模型目录'), 5000);
+    if (tray) updateTray(30000, 100);
+    else {pools['claude-code'].fiveHour = 0; save()}
+    await changed;
+    clearTimeout(timeout);
+    assert.match(labels()[1], /5h 0%/);
+    pools['claude-code'].available = false;
+    save();
+    assert.equal(labels()[1], 'Claude 直连');
+    cleanups.splice(0).reverse().forEach(fn => fn?.());
+    assert.equal(llm.listProviders, original);
+    apply(ctx, {...cfg, showQuotaInGroupName:false});
+    assert.equal(llm.listProviders, original);
+    assert.equal(registered, 0);
+    cleanups.reverse().forEach(fn => fn?.());
+  `], {
+    cwd: fileURLToPath(new URL(".", import.meta.url)),
+    env: { ...process.env, HOME: home, USERPROFILE: home, DSH_HOME: path.join(home, ".dsh") },
+    timeout: 10_000
+  });
+});
+
 test("readAgyPoolQuotaSummary 动态融合 omni-link 多池余量，退订池自动隐身且支持新模型家族识别", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dge-omni-merge-"));
   const poolPath = path.join(dir, "pool.json");

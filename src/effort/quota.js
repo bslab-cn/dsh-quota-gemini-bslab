@@ -1,9 +1,13 @@
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
 export const DEFAULT_AGY_POOL_PATH = path.join(os.homedir(), ".dsh", "agy-accounts", "pool.json");
 export const DEFAULT_OMNI_QUOTA_PATH = path.join(os.homedir(), ".dsh", "omni-link", "quotas.json");
+export const TRAY_QUOTA_PATH = process.platform === "darwin"
+  ? path.join(os.homedir(), "Library", "Preferences", "com.leidai.CodexQuota.plist") : "";
+const TRAY_MAX_AGE_MS = 2 * 3600_000;
 export const CACHE_WARM_WINDOW_MS = 5 * 60_000;
 export const DEFAULT_QUOTA_CACHE_TTL_MS = 2_000;
 export const DEFAULT_QUOTA_LKG_MAX_AGE_MS = 5 * 60_000;
@@ -160,7 +164,32 @@ function computeEffectiveQuotaFields({ fiveHour, fiveHourResetAt, weekly, weekly
   };
 }
 
-function parseOmniQuotaObject(raw, now = Date.now()) {
+// 直连模式下 Omni 驱动可能已停刷。只提取额度字段，不读取其他偏好或写回共享池。
+function readTraySnapshot(key) {
+  try {
+    const data = execFileSync("/usr/bin/plutil", ["-extract", key, "raw", "-o", "-", TRAY_QUOTA_PATH], {
+      encoding: "utf8", timeout: 500, stdio: ["ignore", "pipe", "ignore"]
+    });
+    const { fetchedAt, bucket } = JSON.parse(Buffer.from(data, "base64").toString("utf8"));
+    if (!Number.isFinite(fetchedAt) || !bucket) return null;
+    // 托盘使用 Apple 纪元秒，窗口重置时间则是 Unix 秒。
+    const fetchedMs = (fetchedAt + 978_307_200) * 1000;
+    const values = { fiveHour: null, weekly: null, fiveHourResetAt: "", weeklyResetAt: "" };
+    for (const slot of [bucket.primary, bucket.secondary]) {
+      if (!Number.isFinite(slot?.usedPercent) || slot.usedPercent < 0 || slot.usedPercent > 100) continue;
+      const field = slot.windowDurationMins === 300 ? "fiveHour" : slot.windowDurationMins === 10080 ? "weekly" : null;
+      if (!field) continue;
+      const reset = parseTimestampMs(slot.resetsAt);
+      values[field] = Math.round(100 - slot.usedPercent);
+      values[`${field}ResetAt`] = reset ? new Date(reset).toISOString() : "";
+    }
+    return values.fiveHour === null && values.weekly === null ? null : { fetchedMs, values };
+  } catch {
+    return null;
+  }
+}
+
+function parseOmniQuotaObject(raw, now = Date.now(), tray = {}) {
   const pools = raw?.pools && typeof raw.pools === "object" ? Object.values(raw.pools) : [];
   const out = [];
   for (const p of pools) {
@@ -171,10 +200,14 @@ function parseOmniQuotaObject(raw, now = Date.now()) {
     const key = isFreePool ? (poolKey || String(p.family || "").trim()) : String(p.family || poolKey).trim();
     if (!key) continue;
 
-    const fiveHour = normalizePercent(p.fiveHour);
-    const weekly = normalizePercent(p.weekly);
-    const fiveHourResetAt = typeof p.fiveHourResetAt === "string" ? p.fiveHourResetAt : "";
-    const weeklyResetAt = typeof p.weeklyResetAt === "string" ? p.weeklyResetAt : "";
+    const snapshot = tray[poolKey];
+    const useTray = snapshot && snapshot.fetchedMs <= now && now - snapshot.fetchedMs <= TRAY_MAX_AGE_MS
+      && snapshot.fetchedMs > (parseTimestampMs(p.updatedAt) ?? 0);
+    const quota = useTray ? snapshot.values : p;
+    const fiveHour = normalizePercent(quota.fiveHour);
+    const weekly = normalizePercent(quota.weekly);
+    const fiveHourResetAt = typeof quota.fiveHourResetAt === "string" ? quota.fiveHourResetAt : "";
+    const weeklyResetAt = typeof quota.weeklyResetAt === "string" ? quota.weeklyResetAt : "";
     const cooldownState = evaluateCooldownState(p.cooldownUntil ? { cooldownUntil: p.cooldownUntil } : p.cooldown, now);
     const eff = computeEffectiveQuotaFields({
       fiveHour,
@@ -187,7 +220,8 @@ function parseOmniQuotaObject(raw, now = Date.now()) {
     });
 
     const noteParts = [];
-    if (typeof p.note === "string" && p.note.trim()) noteParts.push(p.note.trim());
+    if (useTray) noteParts.push("本机余量托盘");
+    else if (typeof p.note === "string" && p.note.trim()) noteParts.push(p.note.trim());
     if (eff.inCooldown) {
       const mins = Math.max(1, Math.ceil(eff.cooldownRemainingMs / 60_000));
       noteParts.push(`冷却中（约${mins}分后恢复）`);
@@ -307,6 +341,20 @@ export function createQuotaStateBus({
   const fileCache = new Map();
   const summaryCache = new Map();
   const inFlightSummaries = new Map();
+  let trayCache = {};
+
+  function traySignature(omniPath) {
+    return omniPath === DEFAULT_OMNI_QUOTA_PATH ? getFileStatSignature(TRAY_QUOTA_PATH) : null;
+  }
+
+  function readTray(sig) {
+    if (!sig) return undefined;
+    // 目录查询和其他池的文件事件都复用快照，只有托盘文件实际变化才调用 plutil。
+    if (sig !== trayCache.sig) {
+      trayCache = { sig, pools: { codex: readTraySnapshot("lastQuotaSnapshot"), "claude-code": readTraySnapshot("lastClaudeSnapshot") } };
+    }
+    return trayCache.pools;
+  }
 
   function invalidate() {
     fileCache.clear();
@@ -377,7 +425,7 @@ export function createQuotaStateBus({
     try {
       const res = readJsonResilient(omniQuotaPath, opts);
       if (!res.exists || !res.data) return [];
-      return parseOmniQuotaObject(res.data, now);
+      return parseOmniQuotaObject(res.data, now, readTray(traySignature(omniQuotaPath)));
     } catch {
       return [];
     }
@@ -392,7 +440,8 @@ export function createQuotaStateBus({
       const wallNow = wallNowFn();
       const evalSec = Math.floor(now / 1000);
       const poolSig = poolPath ? (getFileStatSignature(poolPath) || "missing") : "empty";
-      const omniSig = resolvedOmniPath ? (getFileStatSignature(resolvedOmniPath) || "missing") : "empty";
+      const traySig = traySignature(resolvedOmniPath);
+      const omniSig = resolvedOmniPath ? `${getFileStatSignature(resolvedOmniPath) || "missing"}:${traySig}` : "empty";
       const cacheKey = `${poolPath || ""}|${resolvedOmniPath || ""}|${evalSec}`;
 
       const cached = summaryCache.get(cacheKey);
@@ -413,7 +462,7 @@ export function createQuotaStateBus({
       const accId = agyParsed.accId;
 
       const omniRes = resolvedOmniPath ? readJsonResilient(resolvedOmniPath, opts) : { exists: false, data: null, degraded: false };
-      const omniPools = omniRes.data ? parseOmniQuotaObject(omniRes.data, now) : [];
+      const omniPools = omniRes.data ? parseOmniQuotaObject(omniRes.data, now, readTray(traySig)) : [];
       const degraded = Boolean(poolRes.degraded || omniRes.degraded);
 
       // 仅当独立 Claude 池真正活跃且有真实数值（非 statusOnly）时才替换隐藏反重力自带 Claude

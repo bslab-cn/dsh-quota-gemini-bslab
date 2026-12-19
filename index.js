@@ -6,6 +6,7 @@ import { createRotatingLogger } from "./src/common/logger.js";
 import {
   DEFAULT_AGY_POOL_PATH,
   DEFAULT_OMNI_QUOTA_PATH,
+  TRAY_QUOTA_PATH,
   createQuotaStateBus,
   formatCacheWarmthStatus,
   readAgyPoolQuotaSummary,
@@ -187,6 +188,19 @@ const DEFAULT_MD_ROOTS = [
 ];
 const DEFAULT_AUTO_COMPACT_WINDOW = 400_000;
 const QUOTA_POLL_INTERVAL_MS = 120_000;
+
+// DSH Go 从 models/catalog 的组名识别额度，不能把反重力内置 Claude 当成独立订阅。
+function withDirectQuota(provider, families) {
+  const key = provider?.id === "openai-codex" ? "codex" : provider?.id === "anthropic" ? "claude-code" : null;
+  if (!key || !provider.name || /(?:5h|周|weekly)\s*\d+%/i.test(provider.name)) return provider;
+  const pool = families.find((f) => f.source === "omni" && f.poolKey === key);
+  if (!pool) return provider;
+  const parts = [];
+  if (pool.fiveHour !== null && !pool.fiveHourResetPassed) parts.push(`5h ${pool.fiveHour}%`);
+  if (pool.weekly !== null && !pool.weeklyResetPassed) parts.push(`周 ${pool.weekly}%`);
+  if (pool.inCooldown) parts.push("冷却中");
+  return parts.length ? { ...provider, name: `${provider.name} (${parts.join(" · ")})` } : provider;
+}
 
 function sendEffortJson(res, status, data) {
   const body = JSON.stringify(data);
@@ -641,6 +655,26 @@ export function apply(ctx, entryConfig = {}) {
   const enrichCache = new Map();
   const enrichInFlight = new Map();
   let restoreListModels = null;
+  let restoreListProviders = null;
+
+  if (!cfg.registerDirectProvider && cfg.patchOriginalCatalog && cfg.showQuotaInGroupName && typeof llm.listProviders === "function") {
+    const original = llm.listProviders;
+    const wrapped = function (...args) {
+      const providers = original.apply(this, args);
+      const families = readQuotaSummary()?.families;
+      if (!families || !Array.isArray(providers)) return providers;
+      return providers.map((p) => cfg.sourceProviders.includes("*") || cfg.sourceProviders.includes(p?.id)
+        ? withDirectQuota(p, families) : p);
+    };
+    try {
+      llm.listProviders = wrapped;
+      restoreListProviders = () => {
+        if (llm.listProviders === wrapped) llm.listProviders = original;
+      };
+    } catch (err) {
+      writeLog("wrap llm.listProviders failed", String(err));
+    }
+  }
 
   if (cfg.patchOriginalCatalog && rawListModels) {
     const wrappedListModels = async function patchedListModels(provider, ...rest) {
@@ -705,9 +739,9 @@ export function apply(ctx, entryConfig = {}) {
     const checkQuotaChanged = (forceRefresh = false) => {
       const summary = readQuotaSummary(Date.now(), { forceRefresh });
       const nextKey = summary?.refreshKey ?? "";
-      if (!nextKey || nextKey === lastRefreshKey) return;
+      if (nextKey === lastRefreshKey) return;
       lastRefreshKey = nextKey;
-      writeLog("quota state updated, refreshing provider group", { compactTag: summary.compactTag, refreshKey: nextKey });
+      writeLog("quota state updated, refreshing provider group", { compactTag: summary?.compactTag, refreshKey: nextKey });
       if (cfg.registerDirectProvider && adapter) {
         try {
           if (typeof handle?.replace === "function") {
@@ -720,6 +754,9 @@ export function apply(ctx, entryConfig = {}) {
         } catch (err) {
           writeLog("refresh adapter on quota change failed", String(err));
         }
+      }
+      if (restoreListProviders) {
+        try { ctx.emit?.("llm/adapters-updated"); } catch {}
       }
       try {
         ctx.emit?.("llm/providers-changed");
@@ -752,6 +789,7 @@ export function apply(ctx, entryConfig = {}) {
     watchTargetFile(cfg.agyPoolPath);
     if (cfg.agyPoolPath === DEFAULT_AGY_POOL_PATH) {
       watchTargetFile(DEFAULT_OMNI_QUOTA_PATH);
+      watchTargetFile(TRAY_QUOTA_PATH);
     }
     quotaPollTimer = setInterval(() => checkQuotaChanged(false), QUOTA_POLL_INTERVAL_MS);
     quotaPollTimer.unref?.();
@@ -1191,6 +1229,9 @@ export function apply(ctx, entryConfig = {}) {
     } catch {}
     try {
       restoreListModels?.();
+    } catch {}
+    try {
+      restoreListProviders?.();
     } catch {}
   });
 }
