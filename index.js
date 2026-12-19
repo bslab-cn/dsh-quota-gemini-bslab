@@ -1029,16 +1029,6 @@ export function apply(ctx, entryConfig = {}) {
       description: "立即唤醒电脑屏幕亮屏",
       handler: wakeScreenHandler
     });
-    safeRegister({
-      name: "息屏",
-      description: "立即将电脑屏幕息屏（后台任务与网络继续运行）",
-      handler: sleepScreenHandler
-    });
-    safeRegister({
-      name: "亮屏",
-      description: "立即唤醒电脑屏幕亮屏",
-      handler: wakeScreenHandler
-    });
 
     // Freefall remote screen RPC command (works over remote-relay LAN/P2P/5G, SSH, and local)
     const sharedFreefallScreen = globalThis.__DSH_GO_EFFORT_FREEFALL_SCREEN_CTRL__
@@ -1065,7 +1055,7 @@ export function apply(ctx, entryConfig = {}) {
         }
       }
     });
-    registeredCmds.push("/dsh-host", "/screen-off", "/screen-on", "/息屏", "/亮屏");
+    registeredCmds.push("/dsh-host", "/screen-off", "/screen-on");
 
     writeLog("commands registered", { registeredCmds, hasNativeCompact: hasCompact });
   } else {

@@ -2064,7 +2064,7 @@ export function createHostOpsController({
       lines.push(`- 🔁 上次重启自动续跑：已自动唤醒 ${st.lastResumeReport.resumedCount} 个会话`);
     }
     lines.push(
-      `- 可用命令：\`/dsh-host status\`（查状态）、\`/息屏\` / \`/dsh-host sleep\`（立即息屏）、\`/亮屏\` / \`/dsh-host wake\`（立即亮屏）、\`/dsh-host lock\`（安全锁屏不断信号）、\`/dsh-host auto-sleep on|off|45\`（自动兜底开关/分钟数）、\`/dsh-host reload\`（0打断刷界面）、\`/dsh-host restart wait|force\`（重启）、\`/dsh-host cancel\`（取消排队）`
+      `- 可用命令：\`/dsh-host status\`（查状态）、\`/screen-off\` / \`/dsh-host sleep\`（立即息屏）、\`/screen-on\` / \`/dsh-host wake\`（立即亮屏）、\`/dsh-host lock\`（安全锁屏不断信号）、\`/dsh-host auto-sleep on|off|45\`（自动兜底开关/分钟数）、\`/dsh-host reload\`（0打断刷界面）、\`/dsh-host restart wait|force\`（重启）、\`/dsh-host cancel\`（取消排队）`
     );
     return { kind: "success", text: lines.join("\n") };
   }
