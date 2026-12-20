@@ -283,7 +283,8 @@ export function doesPickerLineMatchTarget(pickerLine, targetModel = "", targetTh
   const modelTokenMap = {
     carbon: /carbon/i,
     neon: /neon/i,
-    hydrogen: /hydrogen/i
+    helium: /helium|hydrogen/i,
+    hydrogen: /helium|hydrogen/i
   };
   const modelRe = modelTokenMap[modelKey];
   if (modelRe && !modelRe.test(hay)) return false;
@@ -583,10 +584,19 @@ export function buildSetupAndSendRunCode(cfg) {
       }
 
       // 2. Select model & thinking level with readback verification + automatic retry
+      const HELIUM_MATCHERS = [
+        isRoleWith("menuitemradio", "Helium"),
+        isRoleWith("menuitemradio", "4 Helium"),
+        isRoleWith("menuitem", "Helium"),
+        isRoleWith("menuitemradio", "4 Hydrogen"),
+        isRoleWith("menuitemradio", "Hydrogen"),
+        isRoleWith("menuitem", "4 Hydrogen")
+      ];
       const MODEL_MATCHERS = {
         carbon: [isRoleWith("menuitemradio", "4 Carbon"), isRoleWith("menuitemradio", "Carbon"), isRoleWith("menuitem", "4 Carbon")],
         neon: [isRoleWith("menuitemradio", "4 Neon"), isRoleWith("menuitemradio", "Neon"), isRoleWith("menuitem", "4 Neon")],
-        hydrogen: [isRoleWith("menuitemradio", "4 Hydrogen"), isRoleWith("menuitemradio", "Hydrogen"), isRoleWith("menuitem", "4 Hydrogen")],
+        helium: HELIUM_MATCHERS,
+        hydrogen: HELIUM_MATCHERS,
         auto: [isRoleWith("menuitemradio", "自动"), isRoleWith("menuitemradio", "Auto")]
       };
       const THINK_MATCHERS = {

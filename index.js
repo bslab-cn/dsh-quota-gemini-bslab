@@ -182,7 +182,7 @@ const writeLog = createRotatingLogger(RUNTIME_LOG_PATH);
 const DEFAULT_PROVIDER_ID = "effort-direct";
 const DEFAULT_PROVIDER_NAME = "思考强度直选";
 const DEFAULT_SOURCE_PROVIDERS = ["antigravity"];
-const DEFAULT_PIN_MODELS = ["gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen"];
+const DEFAULT_PIN_MODELS = ["gemini-4-neon", "gemini-4-carbon", "gemini-helium"];
 const DEFAULT_MD_ROOTS = [
   path.join(os.homedir(), "Documents")
 ];
@@ -318,7 +318,7 @@ function inferQuotaFamilyFromModel(modelId, providerId = "") {
   if (/(00-omni-auto|omni-auto|智驭)/.test(combined)) return "__omni_auto__";
   if (/(claude|anthropic|sonnet|opus|haiku|fable)/.test(combined)) return "anthropic";
   if (/(^gpt|\bgpt[-_ ]|\/gpt|__gpt|openai|gpt-oss|codex|astra|sol|terra|luna|\bo1-|\bo3-|\bo4-)/.test(combined)) return "openai";
-  if (/(gemini|google|antigravity|neon|carbon|hydrogen|argon|flash|pro)/.test(combined)) return "google";
+  if (/(gemini|google|antigravity|neon|carbon|helium|hydrogen|argon|flash|pro)/.test(combined)) return "google";
   return "";
 }
 

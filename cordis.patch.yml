@@ -11,7 +11,7 @@
         pinModels:
           - gemini-4-neon
           - gemini-4-carbon
-          - gemini-4-hydrogen
+          - gemini-helium
         patchOriginalCatalog: true
         labelStyle: "zh"
         autoCompactWindow: 400000

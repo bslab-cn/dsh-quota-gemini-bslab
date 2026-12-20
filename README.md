@@ -35,7 +35,7 @@
   - 自动提取当前轮次任务复杂度信号与上轮工具/测试报错信号（上轮报错时自动升档排雷）；
   - 实时评估 5 小时与周池消耗速率，在额度偏紧的纯分析回合主动提示切至免费网页双子星池；
   - 内置 **5 分钟前缀热缓存粘性保护（Cache-Affinity Guard）**：处于热缓存窗口内且配额未告警时保持同档位不乱跳，避免击穿昂贵的前缀缓存；
-- **思考强度直选分组（`00-effort-direct`）**：自动展开本机通道下支持思考强度的模型档位（低 / 中 / 高 / 超高），置顶常用主力模型（默认 `gemini-4-neon`、`gemini-4-carbon`、`gemini-4-hydrogen`），并自动补全上游目录缺失的 `reasoning` 元数据。
+- **思考强度直选分组（`00-effort-direct`）**：自动展开本机通道下支持思考强度的模型档位（低 / 中 / 高 / 超高），置顶常用主力模型（默认 `gemini-4-neon`、`gemini-4-carbon`、`gemini-helium`），并自动补全上游目录缺失的 `reasoning` 元数据。
 
 ### 3. 底栏「网页池」胶囊：官方桌面端 600K 优先 + 网页版防拒答流式直通引擎
 - **双通道自动接力（0 消耗反重力额度）**：
@@ -106,7 +106,7 @@ dsh plugin add github:bslab-cn/dsh-quota-gemini-bslab
         pinModels:
           - gemini-4-neon
           - gemini-4-carbon
-          - gemini-4-hydrogen
+          - gemini-helium
         patchOriginalCatalog: true
         labelStyle: "zh"
         autoCompactWindow: 400000

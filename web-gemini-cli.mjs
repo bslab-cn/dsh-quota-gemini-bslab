@@ -36,7 +36,7 @@ function printHelp() {
   --doctor                   一键体检官方桌面端 Gemini.app、专属浏览器 BrowserOS neo 与排队锁健康状态
   --latest                   读取 --cwd 下的 双子星外包成果/LATEST.json 最新索引摘要（不连浏览器）
   --role <角色>              工作流角色：none | research | plan | review（默认 none）
-  --model <模型>             网页模型：carbon | neon | hydrogen | auto（默认 plan/review=carbon，其余=neon）
+  --model <模型>             网页模型：carbon | neon | helium | auto（默认 plan/review=carbon，其余=neon；兼容 hydrogen）
   --thinking <强度>          思考强度：low | medium | high（默认 plan/review=high，其余=medium）
   --instruction <文本>       任务需求说明（如与 --instruction-file 同用，以后者为主或拼接）
   --instruction-file <路径>  从文件读取需求；传 "-" 表示从标准输入 (stdin) 读取

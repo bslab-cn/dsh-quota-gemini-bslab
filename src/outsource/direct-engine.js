@@ -716,6 +716,7 @@ export async function* executeWebGeminiDirect({
   maxStreamErrorRetries = 1,
   maxStalledPartialRounds = 4,
   transport = "",
+  allowWebHeliumFallback = undefined,
   allowWebHydrogenFallback = true,
   desktopRunner = runGeminiDesktop,
   desktopChecker = checkGeminiDesktopAvailable,
@@ -1110,11 +1111,13 @@ export async function* executeWebGeminiDirect({
     // Step 3 & Step 4: Submit & poll (with bounded silent retry on boilerplate refusal inside same queue slot)
     const retryBudget = Math.max(0, Number(maxRefusalRetries) || 0);
     const requestedModel = String(state?.model || "neon").toLowerCase();
-    const hydrogenFallbackEligible =
-      allowWebHydrogenFallback &&
+    const effectiveWebHeliumFallback =
+      allowWebHeliumFallback !== undefined ? Boolean(allowWebHeliumFallback) : Boolean(allowWebHydrogenFallback);
+    const heliumFallbackEligible =
+      effectiveWebHeliumFallback &&
       transportMode === "auto" &&
       (requestedModel === "carbon" || requestedModel === "neon");
-    let hydrogenActive = false;
+    let heliumActive = false;
     let loopMax = retryBudget;
 
     for (let attempt = 0; attempt <= loopMax; attempt++) {
@@ -1145,8 +1148,8 @@ export async function* executeWebGeminiDirect({
       try {
         setupRes = await client.runScript(
           buildSetupAndSendRunCode({
-            model: hydrogenActive ? "hydrogen" : (state?.model || "neon"),
-            thinking: hydrogenActive ? "high" : (state?.thinking || "medium"),
+            model: heliumActive ? "helium" : (state?.model || "neon"),
+            thinking: heliumActive ? "high" : (state?.thinking || "medium"),
             webSearch: attemptWebSearch,
             keepHistory: attemptKeepHistory,
             continueUrl: attemptContinueUrl,
@@ -1180,12 +1183,12 @@ export async function* executeWebGeminiDirect({
       }
 
       pageId = setupRes.pageId;
-      actualLabel = hydrogenActive
-        ? parseActualModelLabel(setupRes.actualPickerLine, "4 Hydrogen", "高")
+      actualLabel = heliumActive
+        ? parseActualModelLabel(setupRes.actualPickerLine, "Helium", "高")
         : parseActualModelLabel(setupRes.actualPickerLine, modelName, thinkingLabel);
-      if (hydrogenActive) finalThinkingLabel = "高";
-      const expectedModelForVerify = hydrogenActive ? "hydrogen" : (state?.model || "neon");
-      const expectedThinkForVerify = hydrogenActive ? "high" : (state?.thinking || "medium");
+      if (heliumActive) finalThinkingLabel = "高";
+      const expectedModelForVerify = heliumActive ? "helium" : (state?.model || "neon");
+      const expectedThinkForVerify = heliumActive ? "high" : (state?.thinking || "medium");
       const modelVerified = setupRes.modelVerified !== undefined
         ? Boolean(setupRes.modelVerified)
         : (!setupRes.actualPickerLine || doesPickerLineMatchTarget(setupRes.actualPickerLine, expectedModelForVerify, expectedThinkForVerify));
@@ -1559,8 +1562,8 @@ export async function* executeWebGeminiDirect({
       }
 
       if (
-        hydrogenFallbackEligible &&
-        !hydrogenActive &&
+        heliumFallbackEligible &&
+        !heliumActive &&
         attempt === retryBudget &&
         attemptElapsedSec <= refusalWindowSec &&
         isGenericWebGeminiRefusal(finalBody)
@@ -1570,7 +1573,7 @@ export async function* executeWebGeminiDirect({
             await client.runScript(buildClosePageRunCode(pageId), { timeout: 10_000, signal });
           } catch {}
         }
-        writeLog("web-gemini soft refusal on high-tier model, falling back to Hydrogen", {
+        writeLog("web-gemini soft refusal on high-tier model, falling back to Helium", {
           attempt,
           attemptElapsedSec,
           requestedModel,
@@ -1578,9 +1581,9 @@ export async function* executeWebGeminiDirect({
         });
         yield {
           kind: "progress",
-          text: "🛟 网页版高阶模型触发软拒答，正在自动降级为网页端可用档位「4 Hydrogen · 思考 高」做兜底执行…\n"
+          text: "🛟 网页版高阶模型触发软拒答，正在自动降级为网页端可用档位「Helium · 思考 高」做兜底执行…\n"
         };
-        hydrogenActive = true;
+        heliumActive = true;
         loopMax = retryBudget + 1;
         await sleepWithAbort(refusalRetryDelayMs, signal);
         continue;

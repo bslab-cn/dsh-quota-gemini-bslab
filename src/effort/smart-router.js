@@ -36,7 +36,7 @@ export function inferSmartRouterFamily(modelId) {
   if (/(local-free|gemini-free|web-gemini|omlx|ollama)/.test(s)) return "free";
   if (/(claude|anthropic|sonnet|opus|haiku|fable)/.test(s)) return "anthropic";
   if (/(^gpt|\/gpt|openai|gpt-oss|codex|astra|sol|terra|luna|o1-|o3-|o4-)/.test(s)) return "openai";
-  if (/(gemini|google|neon|carbon|hydrogen|argon|flash|pro)/.test(s)) return "google";
+  if (/(gemini|google|neon|carbon|helium|hydrogen|argon|flash|pro)/.test(s)) return "google";
   return "";
 }
 

@@ -41,10 +41,11 @@ const INLINE_TEXT_EXTS = new Set([
 ]);
 
 const MODEL_KEYS = {
-  neon: { code: "Neon", name: "4 Neon" },
-  carbon: { code: "Carbon", name: "4 Carbon" },
-  hydrogen: { code: "Hydrogen", name: "4 Hydrogen" },
-  auto: { code: "自动", name: "自动" }
+  neon: { code: "Neon", name: "4 Neon", matchCodes: ["Neon"] },
+  carbon: { code: "Carbon", name: "4 Carbon", matchCodes: ["Carbon"] },
+  helium: { code: "Helium", name: "Helium", matchCodes: ["Helium", "Hydrogen"] },
+  hydrogen: { code: "Helium", name: "Helium", matchCodes: ["Helium", "Hydrogen"] },
+  auto: { code: "自动", name: "自动", matchCodes: ["自动"] }
 };
 const THINKING_KEYS = {
   low: { prefix: "低", label: "低" },
@@ -1158,9 +1159,11 @@ export async function* runGeminiDesktop({
     const wantThinking = mk.code !== "自动";
     const readModelLabel = (s) => parseModelButtonLabel(elLabel(findModelButton(s.els)));
     let cur = readModelLabel(st);
+    const matchCodes = Array.isArray(mk.matchCodes) && mk.matchCodes.length ? mk.matchCodes : [mk.code];
+    const matchesModelCode = (text) => matchCodes.some((code) => String(text || "").includes(code));
     // 实测：思考等级为「低」时 Gemini.app 的模型按钮标题不带等级后缀（形如“Neon，选择模型”）
     const thinkingMatches = (c) => (tk.label === "低" ? c.thinking === "" || c.thinking.includes("低") : c.thinking.includes(tk.label));
-    const modelOk = (c) => c && c.code.includes(mk.code) && (!wantThinking || thinkingMatches(c));
+    const modelOk = (c) => c && matchesModelCode(c.code) && (!wantThinking || thinkingMatches(c));
     if (!modelOk(cur)) {
       // 打开选择器
       const openPicker = async () => {
@@ -1175,7 +1178,7 @@ export async function* runGeminiDesktop({
         return;
       }
       const popPick = (s, pred) => findPopoverButton(s.els, pred);
-      const keyBtn = popPick(ps, (l) => l.includes(mk.code));
+      const keyBtn = popPick(ps, (l) => matchesModelCode(l));
       if (!keyBtn) {
         await closePopovers();
         yield fail(`模型菜单里找不到「${mk.name}」，Gemini.app 可能已改版`);

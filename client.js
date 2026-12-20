@@ -39,7 +39,7 @@ window.__ModuleLoader__.load({
     const FALLBACK_MODELS = [
       { id: "carbon", name: "4 Carbon", shortName: "Carbon", desc: "代码与复杂工作" },
       { id: "neon", name: "4 Neon", shortName: "Neon", desc: "更深入的分析" },
-      { id: "hydrogen", name: "4 Hydrogen", shortName: "Hydrogen", desc: "高速日常处理" },
+      { id: "helium", name: "Helium", shortName: "Helium", desc: "高速日常处理" },
       { id: "auto", name: "自动", shortName: "自动", desc: "按需求自动匹配" },
     ];
 
@@ -1682,7 +1682,7 @@ window.__ModuleLoader__.load({
         if (/(00-omni-auto|omni-auto|智驭)/.test(s)) return "__omni_auto__";
         if (/(claude|anthropic|sonnet|opus|haiku|fable)/.test(s)) return "anthropic";
         if (/(^gpt|\bgpt[-_ ]|\/gpt|__gpt|openai|gpt-oss|codex|astra|sol|terra|luna|\bo1-|\bo3-|\bo4-)/.test(s)) return "openai";
-        if (/(gemini|google|antigravity|neon|carbon|hydrogen|argon)/.test(s)) return "google";
+        if (/(gemini|google|antigravity|neon|carbon|helium|hydrogen|argon)/.test(s)) return "google";
         return "";
       }
 

@@ -3003,8 +3003,8 @@ test("packProjectMaterials × planDesktopAttachments：xlsx/pptx/文字版 pdf �
   }
 });
 
-test("executeWebGeminiDirect auto 因桌面端不可用回退网页版后，Carbon 连续罐头秒拒 → 自动降级 4 Hydrogen 高兜底成功；显式 web 不触发", async () => {
-  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-wg-hydrogen-"));
+test("executeWebGeminiDirect auto 因桌面端不可用回退网页版后，Carbon 连续罐头秒拒 → 自动降级 Helium 高兜底成功；显式 web 不触发", async () => {
+  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-wg-helium-"));
   try {
     const mkFactory = (setups, closed) => {
       let attemptNum = 0;
@@ -3016,11 +3016,11 @@ test("executeWebGeminiDirect auto 因桌面端不可用回退网页版后，Carb
             attemptNum += 1;
             const sepIdx = code.lastIndexOf("})(");
             setups.push(JSON.parse(code.slice(sepIdx + 3, code.lastIndexOf(");"))));
-            return { ok: true, pageId: 300 + attemptNum, baselineCount: 0, actualPickerLine: setups[setups.length - 1].model === "hydrogen" ? "当前模式为“Hydrogen 高”" : "当前模式为“Carbon 高”", uploadedNames: [], notes: [] };
+            return { ok: true, pageId: 300 + attemptNum, baselineCount: 0, actualPickerLine: setups[setups.length - 1].model === "helium" ? "当前模式为“Helium 高”" : "当前模式为“Carbon 高”", uploadedNames: [], notes: [] };
           }
           if (code.includes("message-content")) {
             return attemptNum >= 3
-              ? { done: true, text: "这是 Hydrogen 给出的完整分析：先拆解问题，再给出方案。", url: "https://gemini.google.com/app/hydro" }
+              ? { done: true, text: "这是 Helium 给出的完整分析：先拆解问题，再给出方案。", url: "https://gemini.google.com/app/helium" }
               : { done: true, text: "我只是一个语言模型，不具备这方面的信息或能力", url: "https://gemini.google.com/app/ref" };
           }
           if (code.includes("page.close()")) {
@@ -3047,14 +3047,14 @@ test("executeWebGeminiDirect auto 因桌面端不可用回退网页版后，Carb
     assert.ok(r.done, "应完成");
     assert.equal(setups.length, 3);
     assert.equal(setups[0].model, "carbon");
-    assert.equal(setups[2].model, "hydrogen");
+    assert.equal(setups[2].model, "helium");
     assert.equal(setups[2].thinking, "high");
     assert.equal(setups[2].webSearch, false);
     assert.match(setups[2].promptText, /【顾问说明/);
-    assert.match(r.progress, /自动降级为网页端可用档位「4 Hydrogen · 思考 高」/);
+    assert.match(r.progress, /自动降级为网页端可用档位「Helium · 思考 高」/);
     assert.equal(r.done.isRefusal, false);
-    assert.match(r.done.body, /Hydrogen 给出的完整分析/);
-    assert.match(r.done.actualLabel, /Hydrogen/);
+    assert.match(r.done.body, /Helium 给出的完整分析/);
+    assert.match(r.done.actualLabel, /Helium/);
     assert.ok(closed.includes(302), "被拒答的临时标签页应关闭");
 
     // 显式 transport=web：沿用原有行为，不降级
@@ -3069,10 +3069,10 @@ test("executeWebGeminiDirect auto 因桌面端不可用回退网页版后，Carb
     });
     assert.equal(setupsWeb.length, 2);
     assert.ok(setupsWeb.every((s) => s.model === "carbon"));
-    assert.doesNotMatch(rWeb.progress, /Hydrogen/);
+    assert.doesNotMatch(rWeb.progress, /Helium/);
     assert.equal(rWeb.done.isRefusal, true);
 
-    // allowWebHydrogenFallback=false 同样关闭
+    // allowWebHydrogenFallback=false 同样关闭（向下兼容旧参数名）
     const setupsOff = [];
     await runDirect({
       cwd: workDir,
@@ -3462,7 +3462,7 @@ test("buildPollAndExtractRunCode 含原生复制捕获钩子、超链接、有�
   assert.match(code, /replace\(\/\\\|\/g/);
 });
 
-test("续聊原网页时若该链接已传过材料包则跳过重复全仓打包，且 Carbon 连续拒答可自动脱离老链接并降级 Hydrogen 兜底", async () => {
+test("续聊原网页时若该链接已传过材料包则跳过重复全仓打包，且 Carbon 连续拒答可自动脱离老链接并降级 Helium 兜底", async () => {
   const work = fs.mkdtempSync(path.join(os.tmpdir(), "wg-cont-refusal-"));
   try {
     fs.writeFileSync(path.join(work, "app.js"), "export const v = 1;\n", "utf8");
@@ -3488,12 +3488,12 @@ test("续聊原网页时若该链接已传过材料包则跳过重复全仓打�
       async runScript(code) {
         if (code.includes("browser.open")) {
           submittedScripts.push(code);
-          const isH = code.includes('"model":"hydrogen"');
+          const isH = code.includes('"model":"helium"');
           return {
             ok: true,
             pageId: 100 + submittedScripts.length,
             baselineCount: 0,
-            actualPickerLine: isH ? '- button "打开模式选择器，当前模式为“Hydrogen 高”"' : '- button "打开模式选择器，当前模式为“Carbon 高”"',
+            actualPickerLine: isH ? '- button "打开模式选择器，当前模式为“Helium 高”"' : '- button "打开模式选择器，当前模式为“Carbon 高”"',
             modelVerified: true,
             uploadedNames: [],
             notes: []
@@ -3504,7 +3504,7 @@ test("续聊原网页时若该链接已传过材料包则跳过重复全仓打�
         if (pollCalls <= 2) {
           return { ok: true, done: true, pageId: 100 + pollCalls, url: "https://gemini.google.com/app/oldchat999", text: "我只会生成文本，你提出的问题超出了我的程序逻辑范畴。" };
         }
-        return { ok: true, done: true, pageId: 103, url: "", text: "## 降级兜底成功\n这是 4 Hydrogen 高思考正常输出的完整技术分析，内容翔实无拒答。" };
+        return { ok: true, done: true, pageId: 103, url: "", text: "## 降级兜底成功\n这是 Helium 高思考正常输出的完整技术分析，内容翔实无拒答。" };
       }
     });
 
@@ -3524,8 +3524,8 @@ test("续聊原网页时若该链接已传过材料包则跳过重复全仓打�
     const progText = events.filter((e) => e.kind === "progress").map((e) => e.text).join("");
     assert.match(progText, /跳过重复全仓打包/, "续聊同一链接且已传过材料包时应跳过重复全仓打包");
     assert.match(progText, /脱离老对话/, "续聊遇到拒答时应提示脱离老对话重试");
-    assert.match(progText, /4 Hydrogen/, "连续拒答时应自动降级 Hydrogen 兜底");
-    assert.equal(submittedScripts.length, 3, "应经历：老链接首试 -> 新对话重试 -> Hydrogen 兜底");
+    assert.match(progText, /Helium/, "连续拒答时应自动降级 Helium 兜底");
+    assert.equal(submittedScripts.length, 3, "应经历：老链接首试 -> 新对话重试 -> Helium 兜底");
     const doneEv = events.find((e) => e.kind === "done");
     assert.ok(doneEv && !doneEv.isRefusal, "最终应由兜底档位成功返回有效分析");
     assert.match(doneEv.body, /降级兜底成功/);

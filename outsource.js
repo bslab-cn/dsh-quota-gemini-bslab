@@ -39,7 +39,7 @@ const PROBE_CACHE_TTL_MS = 3_000;
 export const WEB_GEMINI_MODELS = Object.freeze([
   Object.freeze({ id: "carbon", name: "4 Carbon", shortName: "Carbon", menuMatch: "4 Carbon", desc: "代码与复杂工作" }),
   Object.freeze({ id: "neon", name: "4 Neon", shortName: "Neon", menuMatch: "4 Neon", desc: "更深入的分析" }),
-  Object.freeze({ id: "hydrogen", name: "4 Hydrogen", shortName: "Hydrogen", menuMatch: "4 Hydrogen", desc: "高速日常处理" }),
+  Object.freeze({ id: "helium", name: "Helium", shortName: "Helium", menuMatch: "Helium", desc: "高速日常处理" }),
   Object.freeze({ id: "auto", name: "自动", shortName: "自动", menuMatch: "自动", desc: "按需求自动匹配" })
 ]);
 
@@ -61,10 +61,15 @@ const MODEL_ALIASES = new Map([
   ["4 neon", "neon"],
   ["4-neon", "neon"],
   ["gemini-4-neon", "neon"],
-  ["hydrogen", "hydrogen"],
-  ["4 hydrogen", "hydrogen"],
-  ["4-hydrogen", "hydrogen"],
-  ["gemini-4-hydrogen", "hydrogen"],
+  ["helium", "helium"],
+  ["4 helium", "helium"],
+  ["4-helium", "helium"],
+  ["gemini-helium", "helium"],
+  ["gemini-4-helium", "helium"],
+  ["hydrogen", "helium"],
+  ["4 hydrogen", "helium"],
+  ["4-hydrogen", "helium"],
+  ["gemini-4-hydrogen", "helium"],
   ["auto", "auto"],
   ["自动", "auto"]
 ]);
