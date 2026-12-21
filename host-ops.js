@@ -4,6 +4,7 @@ import os from "node:os";
 import crypto from "node:crypto";
 import { spawn, execFile, execFileSync } from "node:child_process";
 import { getDefaultWebGeminiQueueStatus } from "./web-gemini-runner.js";
+import { createLanTransferServer } from "./lan-transfer.js";
 
 export const HOST_OPS_API_PATH = "/api/dsh-go-effort/host-ops";
 export const HOST_RELOAD_STREAM_PATH = "/api/dsh-go-effort/host-reload-stream";
@@ -885,6 +886,7 @@ export function createHostOpsController({
   const bootId = crypto.randomBytes(6).toString("hex");
   const startedAtMs = nowFn();
   const reloadClients = new Map();
+  const lanTransfer = createLanTransferServer();
   let reloadSeq = 0;
   let lastRestartTriggeredAt = 0;
   let lastUpdateCache = null;
@@ -1931,10 +1933,17 @@ export function createHostOpsController({
   }
 
   async function handleSlashCommand(invocation) {
-    const raw = String(invocation?.rawInput ?? invocation?.input ?? "").trim().toLowerCase();
+    const rawOriginal = String(invocation?.rawInput ?? invocation?.input ?? "").trim();
+    const raw = rawOriginal.toLowerCase();
     const parts = raw ? raw.split(/\s+/) : [];
     const sub = parts[0] || "status";
     const sessionId = invocation?.sessionId ?? invocation?.session?.id ?? null;
+
+    if (sub === "lan-ticket" || sub === "lan-file") {
+      const targetPath = rawOriginal.replace(/^\S+\s*/, "").trim();
+      const ticket = await lanTransfer.issueTicket(targetPath);
+      return { kind: ticket.ok ? "success" : "error", text: JSON.stringify(ticket) };
+    }
 
     if (sub === "reload" || sub === "refresh") {
       const res = triggerUiReload("slash-command");
@@ -2112,6 +2121,7 @@ export function createHostOpsController({
       } catch {}
     }
     reloadClients.clear();
+    lanTransfer.dispose();
   }
 
   return {
