@@ -9,8 +9,51 @@ export const TRAY_QUOTA_PATH = process.platform === "darwin"
   ? path.join(os.homedir(), "Library", "Preferences", "com.leidai.CodexQuota.plist") : "";
 const TRAY_MAX_AGE_MS = 2 * 3600_000;
 export const CACHE_WARM_WINDOW_MS = 5 * 60_000;
+export const FIVE_HOUR_WINDOW_MS = 5 * 3_600_000;
+export const WEEKLY_WINDOW_MS = 7 * 24 * 3_600_000;
 export const DEFAULT_QUOTA_CACHE_TTL_MS = 2_000;
 export const DEFAULT_QUOTA_LKG_MAX_AGE_MS = 5 * 60_000;
+
+/**
+ * 与 dsh-agy-link 对齐的额度时间基准计算：
+ * 将剩余额度比例与窗口剩余时间比例对比，给出时间基准竖线位置与消耗节奏状态。
+ */
+export function computeQuotaPacing(remainingPercent, resetTimeIso, windowMs, now = Date.now()) {
+  if (typeof remainingPercent !== "number" || !Number.isFinite(remainingPercent) || windowMs <= 0) {
+    return null;
+  }
+  const resetMs = parseTimestampMs(resetTimeIso);
+  if (resetMs === null) return null;
+  const diffMs = resetMs - now;
+  if (diffMs <= 0) return null;
+
+  const remainingFraction = Math.max(0, Math.min(1, remainingPercent / 100));
+  const timeRemainingFraction = Math.max(0, Math.min(1, diffMs / windowMs));
+  const elapsedFraction = 1 - timeRemainingFraction;
+  const surplus = remainingFraction - timeRemainingFraction;
+
+  let status = "on_track";
+  if (elapsedFraction >= 0.04 && surplus <= -0.15) {
+    status = "burning_fast";
+  } else if (surplus >= 0.15) {
+    status = "surplus";
+  }
+
+  const fullWindowStart = remainingFraction >= 0.999 && elapsedFraction < 0.04;
+  const showTimeMarker = !fullWindowStart;
+  const markerLeftPct = Math.max(2, Math.min(98, Math.round(timeRemainingFraction * 100)));
+  const surplusPct = Math.round(Math.abs(surplus) * 100);
+
+  return {
+    status,
+    timeRemainingFraction,
+    elapsedFraction,
+    surplus,
+    surplusPct,
+    showTimeMarker,
+    markerLeftPct
+  };
+}
 
 export function parseTimestampMs(raw) {
   if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) {

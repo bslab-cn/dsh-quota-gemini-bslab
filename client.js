@@ -502,16 +502,29 @@ window.__ModuleLoader__.load({
   flex-shrink: 0;
 }
 .dge-quota-track {
+  position: relative;
   width: 100%;
   height: 7px;
   border-radius: 999px;
   background: rgba(127, 127, 127, 0.16);
-  overflow: hidden;
+  overflow: visible;
 }
 .dge-quota-fill {
   height: 100%;
   border-radius: 999px;
   transition: width 0.22s ease;
+}
+.dge-quota-pace-marker {
+  position: absolute;
+  top: -1.5px;
+  bottom: -1.5px;
+  width: 1.5px;
+  margin-left: -0.75px;
+  border-radius: 1px;
+  background: var(--dsw-alias-text-primary, #18181b);
+  box-shadow: 0 0 0 0.5px var(--dsw-alias-bg-elevated, rgba(255, 255, 255, 0.65));
+  opacity: 0.72;
+  pointer-events: none;
 }
 .dge-quota-legend {
   display: flex;
@@ -1419,6 +1432,50 @@ window.__ModuleLoader__.load({
         );
       }
 
+      const FIVE_H_WINDOW_MS = 5 * 3_600_000;
+      const SEVEN_D_WINDOW_MS = 7 * 24 * 3_600_000;
+
+      function computeClientQuotaPacing(remainingPercent, resetTimeIso, windowMs, now = Date.now()) {
+        if (typeof remainingPercent !== "number" || !Number.isFinite(remainingPercent) || windowMs <= 0) {
+          return null;
+        }
+        if (!resetTimeIso || typeof resetTimeIso !== "string") return null;
+        const resetMs = Date.parse(resetTimeIso);
+        if (Number.isNaN(resetMs)) return null;
+        const diffMs = resetMs - now;
+        if (diffMs <= 0) return null;
+        const remainingFraction = Math.max(0, Math.min(1, remainingPercent / 100));
+        const timeRemainingFraction = Math.max(0, Math.min(1, diffMs / windowMs));
+        const elapsedFraction = 1 - timeRemainingFraction;
+        const surplus = remainingFraction - timeRemainingFraction;
+        let status = "on_track";
+        if (elapsedFraction >= 0.04 && surplus <= -0.15) {
+          status = "burning_fast";
+        } else if (surplus >= 0.15) {
+          status = "surplus";
+        }
+        const fullWindowStart = remainingFraction >= 0.999 && elapsedFraction < 0.04;
+        const showTimeMarker = !fullWindowStart;
+        const markerLeftPct = Math.max(2, Math.min(98, Math.round(timeRemainingFraction * 100)));
+        const surplusPct = Math.round(Math.abs(surplus) * 100);
+        const paceLabel =
+          status === "surplus"
+            ? `节奏充裕（富裕 +${surplusPct}%）`
+            : status === "burning_fast"
+              ? `消耗较快（超耗 ${surplusPct}%）`
+              : "消耗均衡";
+        return {
+          status,
+          timeRemainingFraction,
+          elapsedFraction,
+          surplus,
+          surplusPct,
+          showTimeMarker,
+          markerLeftPct,
+          paceLabel,
+        };
+      }
+
       function quotaToneColor(percent) {
         if (typeof percent !== "number" || !Number.isFinite(percent)) return "#9ca3af";
         // 与手机端 DSH Go 一致的 iPhone 电量三色阶：>50% 翡翠绿，21%-50% 暖琥珀黄，<=20% 珊瑚红
@@ -1575,24 +1632,36 @@ window.__ModuleLoader__.load({
             (typeof active?.weekly === "number" && active.weekly <= 20),
         );
 
-        const renderBarRow = (key, label, percent, resetText) => {
+        const renderBarRow = (key, label, percent, resetText, resetAt, windowMs) => {
           if (typeof percent !== "number" || !Number.isFinite(percent)) return null;
           const pct = Math.max(0, Math.min(100, Math.round(percent)));
           const color = quotaToneColor(pct);
           const metaLabel = resetText ? `${label} · ${resetText}` : label;
+          const pacing = computeClientQuotaPacing(pct, resetAt, windowMs);
+          const barTitle = pacing
+            ? `${pct}% · ${pacing.paceLabel} · 窗口剩余时间 ${Math.round(pacing.timeRemainingFraction * 100)}%${resetText ? ` · ${resetText}` : ""}`
+            : metaLabel;
           return h(
             "div",
             { key, className: "dge-quota-row" },
             h(
               "div",
               { className: "dge-quota-row-meta" },
-              h("span", { className: "dge-quota-row-label", title: metaLabel }, metaLabel),
-              h("span", { className: "dge-quota-row-pct", style: { color } }, `${pct}%`),
+              h("span", { className: "dge-quota-row-label", title: barTitle }, metaLabel),
+              h("span", { className: "dge-quota-row-pct", style: { color }, title: barTitle }, `${pct}%`),
             ),
             h(
               "div",
-              { className: "dge-quota-track" },
+              { className: "dge-quota-track", title: barTitle },
               h("div", { className: "dge-quota-fill", style: { width: `${pct}%`, background: color } }),
+              pacing?.showTimeMarker
+                ? h("span", {
+                    className: "dge-quota-pace-marker",
+                    "data-pace-status": pacing.status,
+                    style: { left: `${pacing.markerLeftPct}%` },
+                    title: `窗口时间剩余基准线（${pacing.paceLabel}）`,
+                  })
+                : null,
             ),
           );
         };
@@ -1642,8 +1711,8 @@ window.__ModuleLoader__.load({
                 ),
                 isCur && h("span", { className: "dge-quota-cur-badge" }, "当前"),
               ),
-              renderBarRow("wk", fam.fiveHour === null ? "周总额度" : "内环 · 周总额度", fam.weekly, fam.weeklyReset),
-              renderBarRow("5h", "外环 · 5 小时池", fam.fiveHour, fam.fiveHourReset),
+              renderBarRow("wk", fam.fiveHour === null ? "周总额度" : "内环 · 周总额度", fam.weekly, fam.weeklyReset, fam.weeklyResetAt, SEVEN_D_WINDOW_MS),
+              renderBarRow("5h", "外环 · 5 小时池", fam.fiveHour, fam.fiveHourReset, fam.fiveHourResetAt, FIVE_H_WINDOW_MS),
               fam.note &&
                 h(
                   "div",
@@ -1660,7 +1729,7 @@ window.__ModuleLoader__.load({
           h(
             "div",
             { className: "dge-quota-legend" },
-            h("span", null, "外环 = 5 小时短窗 · 内环 = 周总额度"),
+            h("span", null, "外环 5h · 内环周 · 竖线=时间基准"),
             h("span", null, "绿>50% · 黄21-50% · 红≤20%"),
           ),
           isLow &&

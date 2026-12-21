@@ -2,6 +2,7 @@
 // Mounts only when dsh-go-bridge exposes `ctx.dshGo`; pure desktop hosts ignore it.
 
 import os from "node:os";
+import { FIVE_HOUR_WINDOW_MS, WEEKLY_WINDOW_MS, computeQuotaPacing } from "./src/effort/quota.js";
 
 const EFFORT_CYCLE = ["smart", "auto", "low", "medium", "high", "xhigh"];
 const VALID_EFFORTS = new Set([...EFFORT_CYCLE, "max"]);
@@ -317,12 +318,22 @@ function buildQuotaPanelData({ runtimeState, summary, cacheWarmthText, activeFam
           ? pctTone(fiveHour)
           : "info";
 
+  const formatPaceTag = (pacing) => {
+    if (!pacing || !pacing.showTimeMarker) return "";
+    if (pacing.status === "surplus") return t(locale, `富裕+${pacing.surplusPct}%`, `Surplus +${pacing.surplusPct}%`);
+    if (pacing.status === "burning_fast") return t(locale, `偏快-${pacing.surplusPct}%`, `Fast -${pacing.surplusPct}%`);
+    return t(locale, "节奏均衡", "On pace");
+  };
+
+  const weeklyPaceTag = hasWeekly ? formatPaceTag(computeQuotaPacing(weekly, primary?.weeklyResetAt, WEEKLY_WINDOW_MS)) : "";
+  const fiveHourPaceTag = hasFiveHour ? formatPaceTag(computeQuotaPacing(fiveHour, primary?.fiveHourResetAt, FIVE_HOUR_WINDOW_MS)) : "";
+
   const weeklyCaptionParts = hasWeekly
-    ? [`${weekly}%`, primary?.weeklyReset || "", pSnap.cooldownNote || ""].filter(Boolean)
+    ? [`${weekly}%`, weeklyPaceTag, primary?.weeklyReset || "", pSnap.cooldownNote || ""].filter(Boolean)
     : [t(locale, "暂无周池数据", "No weekly pool data")];
 
   const fiveHourCaptionParts = hasFiveHour
-    ? [`${fiveHour}%`, primary?.fiveHourReset || "", pSnap.inCooldown ? t(locale, "池冷却中", "Cooling down") : ""].filter(Boolean)
+    ? [`${fiveHour}%`, fiveHourPaceTag, primary?.fiveHourReset || "", pSnap.inCooldown ? t(locale, "池冷却中", "Cooling down") : ""].filter(Boolean)
     : [t(locale, "暂无 5 小时池数据", "No 5h pool data")];
 
   return {
