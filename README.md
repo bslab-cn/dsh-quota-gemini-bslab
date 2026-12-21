@@ -1,6 +1,8 @@
-# BSLab · DSH Quota & Free Gemini Hub (`dsh-quota-gemini-bslab` v0.10.0)
+# BSLab · DSH Quota & Free Gemini Hub (`dsh-quota-gemini-bslab` v0.12.0)
 
 > **简体中文** | [English](./README.en.md) | 官网：[bslab.cn](https://bslab.cn)
+>
+> **v0.12.0 更新亮点**：新增**额度窗口时间基准线与消耗节奏提示**；新增 `/dsh-host lan-ticket` **同 Wi-Fi 局域网按需直连文件传输**（独立空闲端口＋短效随机 Token＋敏感路径拦截）；全面适配 **Gemini Helium** 档位与最新菜单；移除易误判的「智能思考（smart）」，回归清爽可控的**纯手动思考强度直选与 `/effort`**；修复关闭直选后 Codex/Claude 额度展示与 `/compact` 桥接。
 >
 > *原包名 `dsh-go-effort` 全新升级更名为 `dsh-quota-gemini-bslab`（BSLab 系列插件）；内部路由与 DSH Go 手机端 100% 向下兼容。*
 >

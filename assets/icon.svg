@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
+  <defs>
+    <linearGradient id="bg" x1="10" y1="10" x2="118" y2="118" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0F172A"/>
+      <stop offset="55%" stop-color="#111827"/>
+      <stop offset="100%" stop-color="#064E3B"/>
+    </linearGradient>
+    <linearGradient id="outerRing" x1="22" y1="22" x2="106" y2="106" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#34D399"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+    <linearGradient id="innerRing" x1="36" y1="36" x2="92" y2="92" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#A78BFA"/>
+      <stop offset="100%" stop-color="#F59E0B"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="112" height="112" rx="28" fill="url(#bg)"/>
+  <rect x="8.75" y="8.75" width="110.5" height="110.5" rx="27.25" stroke="white" stroke-opacity="0.14" stroke-width="1.5"/>
+  <!-- Outer 5h quota ring track & arc -->
+  <circle cx="64" cy="64" r="38" stroke="white" stroke-opacity="0.12" stroke-width="8"/>
+  <path d="M64 26 A38 38 0 1 1 30.8 82.6" stroke="url(#outerRing)" stroke-width="8" stroke-linecap="round"/>
+  <!-- Inner weekly quota ring track & arc -->
+  <circle cx="64" cy="64" r="24" stroke="white" stroke-opacity="0.12" stroke-width="7"/>
+  <path d="M64 40 A24 24 0 1 1 45.4 79.1" stroke="url(#innerRing)" stroke-width="7" stroke-linecap="round"/>
+  <!-- Center sparkle -->
+  <path d="M64 52L66.8 61.2L76 64L66.8 66.8L64 76L61.2 66.8L52 64L61.2 61.2L64 52Z" fill="white"/>
+</svg>
