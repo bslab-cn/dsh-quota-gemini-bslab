@@ -507,6 +507,10 @@ window.__ModuleLoader__.load({
   background: rgba(127, 127, 127, 0.16);
   overflow: visible;
 }
+.dge-quota-track.has-race {
+  margin-top: 10px;
+  margin-bottom: 2px;
+}
 .dge-quota-fill {
   height: 100%;
   border-radius: 999px;
@@ -520,9 +524,35 @@ window.__ModuleLoader__.load({
   margin-left: -0.75px;
   border-radius: 1px;
   background: var(--dsw-alias-text-primary, #18181b);
-  box-shadow: 0 0 0 0.5px var(--dsw-alias-bg-elevated, rgba(255, 255, 255, 0.65));
-  opacity: 0.72;
+  opacity: 0.35;
   pointer-events: none;
+}
+.dge-quota-tortoise,
+.dge-quota-rabbit {
+  position: absolute;
+  top: -12px;
+  transform: translateX(-50%);
+  font-size: 11.5px;
+  line-height: 1;
+  pointer-events: none;
+  user-select: none;
+  transition: left 0.22s ease;
+}
+.dge-quota-rabbit {
+  z-index: 2;
+}
+.dge-quota-rabbit.is-close {
+  top: -14px;
+}
+.dge-quota-race-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-top: 3px;
+  font-size: 10.5px;
+  line-height: 1.3;
+  color: var(--dsw-alias-text-secondary, inherit);
 }
 .dge-quota-legend {
   display: flex;
@@ -1222,6 +1252,18 @@ window.__ModuleLoader__.load({
       const FIVE_H_WINDOW_MS = 5 * 3_600_000;
       const SEVEN_D_WINDOW_MS = 7 * 24 * 3_600_000;
 
+      function formatClientCompactEta(ms) {
+        const totalMins = Math.max(1, Math.floor(ms / 60_000));
+        const days = Math.floor(totalMins / 1440);
+        const hours = Math.floor((totalMins % 1440) / 60);
+        const mins = totalMins % 60;
+        if (days > 0 && hours > 0) return `${days}天${hours}时`;
+        if (days > 0) return `${days}天`;
+        if (hours > 0 && mins > 0) return `${hours}时${mins}分`;
+        if (hours > 0) return `${hours}小时`;
+        return `${mins}分钟`;
+      }
+
       function computeClientQuotaPacing(remainingPercent, resetTimeIso, windowMs, now = Date.now()) {
         if (typeof remainingPercent !== "number" || !Number.isFinite(remainingPercent) || windowMs <= 0) {
           return null;
@@ -1231,9 +1273,11 @@ window.__ModuleLoader__.load({
         if (Number.isNaN(resetMs)) return null;
         const diffMs = resetMs - now;
         if (diffMs <= 0) return null;
-        const remainingFraction = Math.max(0, Math.min(1, remainingPercent / 100));
+        const pct = Math.max(0, Math.min(100, Math.round(remainingPercent)));
+        const remainingFraction = pct / 100;
         const timeRemainingFraction = Math.max(0, Math.min(1, diffMs / windowMs));
         const elapsedFraction = 1 - timeRemainingFraction;
+        const usedFraction = Math.max(0, 1 - remainingFraction);
         const surplus = remainingFraction - timeRemainingFraction;
         let status = "on_track";
         if (elapsedFraction >= 0.04 && surplus <= -0.15) {
@@ -1244,13 +1288,30 @@ window.__ModuleLoader__.load({
         const fullWindowStart = remainingFraction >= 0.999 && elapsedFraction < 0.04;
         const showTimeMarker = !fullWindowStart;
         const markerLeftPct = Math.max(2, Math.min(98, Math.round(timeRemainingFraction * 100)));
+        const rabbitLeftPct = Math.max(2, Math.min(98, pct));
         const surplusPct = Math.round(Math.abs(surplus) * 100);
-        const paceLabel =
-          status === "surplus"
-            ? `节奏充裕（富裕 +${surplusPct}%）`
-            : status === "burning_fast"
-              ? `消耗较快（超耗 ${surplusPct}%）`
-              : "消耗均衡";
+        const raceLabel =
+          pct <= 5
+            ? "🏁 撞线待重置"
+            : status === "surplus"
+              ? `🐇 悠着呢 +${surplusPct}%`
+              : status === "burning_fast"
+                ? `🐇 飙太快 -${surplusPct}%`
+                : "🐢🐇 齐头并进";
+        let etaHint = "";
+        if (pct <= 0) {
+          etaHint = "已耗尽";
+        } else if (elapsedFraction >= 0.04) {
+          if (usedFraction <= 0.005) {
+            etaHint = "稳用到重置";
+          } else {
+            const elapsedMs = Math.max(60_000, windowMs - diffMs);
+            const projectedRemainMs = (remainingFraction / usedFraction) * elapsedMs;
+            etaHint = projectedRemainMs >= diffMs * 0.98
+              ? "稳用到重置"
+              : `预计撑 ${formatClientCompactEta(projectedRemainMs)}`;
+          }
+        }
         return {
           status,
           timeRemainingFraction,
@@ -1259,7 +1320,9 @@ window.__ModuleLoader__.load({
           surplusPct,
           showTimeMarker,
           markerLeftPct,
-          paceLabel,
+          rabbitLeftPct,
+          raceLabel,
+          etaHint,
         };
       }
 
@@ -1425,9 +1488,19 @@ window.__ModuleLoader__.load({
           const color = quotaToneColor(pct);
           const metaLabel = resetText ? `${label} · ${resetText}` : label;
           const pacing = computeClientQuotaPacing(pct, resetAt, windowMs);
+          const showRace = Boolean(pacing?.showTimeMarker);
           const barTitle = pacing
-            ? `${pct}% · ${pacing.paceLabel} · 窗口剩余时间 ${Math.round(pacing.timeRemainingFraction * 100)}%${resetText ? ` · ${resetText}` : ""}`
+            ? `${pct}% · ${pacing.raceLabel}${pacing.etaHint ? ` · ${pacing.etaHint}` : ""} · 窗口剩余时间 ${Math.round(pacing.timeRemainingFraction * 100)}%${resetText ? ` · ${resetText}` : ""}`
             : metaLabel;
+          const raceColor =
+            pct <= 5
+              ? "#ff453a"
+              : pacing?.status === "surplus"
+                ? "#30d158"
+                : pacing?.status === "burning_fast"
+                  ? "#f5a623"
+                  : undefined;
+          const isClose = showRace && Math.abs(pacing.rabbitLeftPct - pacing.markerLeftPct) < 7;
           return h(
             "div",
             { key, className: "dge-quota-row" },
@@ -1439,17 +1512,50 @@ window.__ModuleLoader__.load({
             ),
             h(
               "div",
-              { className: "dge-quota-track", title: barTitle },
+              { className: `dge-quota-track${showRace ? " has-race" : ""}`, title: barTitle },
               h("div", { className: "dge-quota-fill", style: { width: `${pct}%`, background: color } }),
-              pacing?.showTimeMarker
+              showRace
                 ? h("span", {
                     className: "dge-quota-pace-marker",
                     "data-pace-status": pacing.status,
                     style: { left: `${pacing.markerLeftPct}%` },
-                    title: `窗口时间剩余基准线（${pacing.paceLabel}）`,
                   })
                 : null,
+              showRace
+                ? h(
+                    "span",
+                    {
+                      className: "dge-quota-tortoise",
+                      style: { left: `${pacing.markerLeftPct}%` },
+                      "aria-hidden": "true",
+                    },
+                    "🐢",
+                  )
+                : null,
+              showRace
+                ? h(
+                    "span",
+                    {
+                      className: `dge-quota-rabbit${isClose ? " is-close" : ""}`,
+                      style: { left: `${pacing.rabbitLeftPct}%` },
+                      "aria-hidden": "true",
+                    },
+                    "🐇",
+                  )
+                : null,
             ),
+            showRace &&
+              h(
+                "div",
+                { className: "dge-quota-race-meta" },
+                h("span", { style: raceColor ? { color: raceColor, fontWeight: 600 } : undefined }, pacing.raceLabel),
+                pacing.etaHint &&
+                  h(
+                    "span",
+                    { style: pacing.etaHint.startsWith("预计撑") ? { color: "#f5a623", fontWeight: 600 } : { opacity: 0.78 } },
+                    pacing.etaHint,
+                  ),
+              ),
           );
         };
 
@@ -1516,7 +1622,7 @@ window.__ModuleLoader__.load({
           h(
             "div",
             { className: "dge-quota-legend" },
-            h("span", null, "外环 5h · 内环周 · 竖线=时间基准"),
+            h("span", null, "🐇余量 · 🐢时间基准（🐇在右充裕）"),
             h("span", null, "绿>50% · 黄21-50% · 红≤20%"),
           ),
           isLow &&

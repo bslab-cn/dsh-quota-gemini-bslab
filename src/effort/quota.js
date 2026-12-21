@@ -14,9 +14,21 @@ export const WEEKLY_WINDOW_MS = 7 * 24 * 3_600_000;
 export const DEFAULT_QUOTA_CACHE_TTL_MS = 2_000;
 export const DEFAULT_QUOTA_LKG_MAX_AGE_MS = 5 * 60_000;
 
+function formatCompactEtaDuration(ms) {
+  const totalMins = Math.max(1, Math.floor(ms / 60_000));
+  const days = Math.floor(totalMins / 1440);
+  const hours = Math.floor((totalMins % 1440) / 60);
+  const mins = totalMins % 60;
+  if (days > 0 && hours > 0) return `${days}天${hours}时`;
+  if (days > 0) return `${days}天`;
+  if (hours > 0 && mins > 0) return `${hours}时${mins}分`;
+  if (hours > 0) return `${hours}小时`;
+  return `${mins}分钟`;
+}
+
 /**
- * 与 dsh-agy-link 对齐的额度时间基准计算：
- * 将剩余额度比例与窗口剩余时间比例对比，给出时间基准竖线位置与消耗节奏状态。
+ * 与 dsh-agy-link 对齐的额度时间基准计算 + 龟兔赛跑标签与续航预测：
+ * 将剩余额度比例与窗口剩余时间比例对比，给出乌龟基准位置、兔子消耗状态与预计续航。
  */
 export function computeQuotaPacing(remainingPercent, resetTimeIso, windowMs, now = Date.now()) {
   if (typeof remainingPercent !== "number" || !Number.isFinite(remainingPercent) || windowMs <= 0) {
@@ -27,9 +39,11 @@ export function computeQuotaPacing(remainingPercent, resetTimeIso, windowMs, now
   const diffMs = resetMs - now;
   if (diffMs <= 0) return null;
 
-  const remainingFraction = Math.max(0, Math.min(1, remainingPercent / 100));
+  const pct = Math.max(0, Math.min(100, Math.round(remainingPercent)));
+  const remainingFraction = pct / 100;
   const timeRemainingFraction = Math.max(0, Math.min(1, diffMs / windowMs));
   const elapsedFraction = 1 - timeRemainingFraction;
+  const usedFraction = Math.max(0, 1 - remainingFraction);
   const surplus = remainingFraction - timeRemainingFraction;
 
   let status = "on_track";
@@ -42,7 +56,32 @@ export function computeQuotaPacing(remainingPercent, resetTimeIso, windowMs, now
   const fullWindowStart = remainingFraction >= 0.999 && elapsedFraction < 0.04;
   const showTimeMarker = !fullWindowStart;
   const markerLeftPct = Math.max(2, Math.min(98, Math.round(timeRemainingFraction * 100)));
+  const rabbitLeftPct = Math.max(2, Math.min(98, pct));
   const surplusPct = Math.round(Math.abs(surplus) * 100);
+
+  const raceLabel =
+    pct <= 5
+      ? "🏁 撞线待重置"
+      : status === "surplus"
+        ? `🐇 悠着呢 +${surplusPct}%`
+        : status === "burning_fast"
+          ? `🐇 飙太快 -${surplusPct}%`
+          : "🐢🐇 齐头并进";
+
+  let etaHint = "";
+  if (pct <= 0) {
+    etaHint = "已耗尽";
+  } else if (elapsedFraction >= 0.04) {
+    if (usedFraction <= 0.005) {
+      etaHint = "稳用到重置";
+    } else {
+      const elapsedMs = Math.max(60_000, windowMs - diffMs);
+      const projectedRemainMs = (remainingFraction / usedFraction) * elapsedMs;
+      etaHint = projectedRemainMs >= diffMs * 0.98
+        ? "稳用到重置"
+        : `预计撑 ${formatCompactEtaDuration(projectedRemainMs)}`;
+    }
+  }
 
   return {
     status,
@@ -51,7 +90,10 @@ export function computeQuotaPacing(remainingPercent, resetTimeIso, windowMs, now
     surplus,
     surplusPct,
     showTimeMarker,
-    markerLeftPct
+    markerLeftPct,
+    rabbitLeftPct,
+    raceLabel,
+    etaHint
   };
 }
 
