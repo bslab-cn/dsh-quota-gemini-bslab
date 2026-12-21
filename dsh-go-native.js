@@ -4,7 +4,7 @@
 import os from "node:os";
 import { FIVE_HOUR_WINDOW_MS, WEEKLY_WINDOW_MS, computeQuotaPacing } from "./src/effort/quota.js";
 
-const EFFORT_CYCLE = ["smart", "auto", "low", "medium", "high", "xhigh"];
+const EFFORT_CYCLE = ["auto", "low", "medium", "high", "xhigh"];
 const VALID_EFFORTS = new Set([...EFFORT_CYCLE, "max"]);
 
 const MAX_STRIP_LEN = 24;
@@ -82,7 +82,6 @@ function normalizeEvent(rawEvent) {
 function effortDisplayName(effort, locale) {
   const key = String(effort || "auto").toLowerCase();
   const mapZh = {
-    smart: "智能档",
     auto: "跟随模型",
     low: "低档",
     medium: "中档",
@@ -91,7 +90,6 @@ function effortDisplayName(effort, locale) {
     max: "满血",
   };
   const mapEn = {
-    smart: "Smart",
     auto: "Auto",
     low: "Low",
     medium: "Medium",
@@ -276,14 +274,7 @@ function buildQuotaPanelData({ runtimeState, summary, cacheWarmthText, activeFam
       };
     });
 
-  const lastRoute = runtimeState?.lastRouteDecision;
-  const baseRouteText = lastRoute
-    ? t(
-        locale,
-        `最近智能路由：${effortDisplayName(lastRoute.effort, locale)}（${lastRoute.reason || lastRoute.tier || "smart"}）`,
-        `Last smart route: ${effortDisplayName(lastRoute.effort, locale)} (${lastRoute.reason || lastRoute.tier || "smart"})`,
-      )
-    : cacheWarmthText || t(locale, "点下方选项即可即时切换思考强度档位。", "Pick an effort level below to apply immediately.");
+  const baseRouteText = cacheWarmthText || t(locale, "点下方选项即可即时切换思考强度档位。", "Pick an effort level below to apply immediately.");
 
   let guardNotice = "";
   if (pSnap.inCooldown || pSnap.rateLimited) {
@@ -409,11 +400,6 @@ function buildQuotaPanelView(locale) {
         id: "select-effort",
         selected: { $: "data.effortValue" },
         options: [
-          {
-            value: "smart",
-            label: t(locale, "智能调优 (smart)", "Smart (smart)"),
-            description: t(locale, "结合任务难度与额度自动升降档", "Adaptive effort based on task & quota"),
-          },
           {
             value: "auto",
             label: t(locale, "跟随所选模型 (auto)", "Model Default (auto)"),

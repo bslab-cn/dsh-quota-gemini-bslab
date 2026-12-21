@@ -1,9 +1,4 @@
 import { readAgyPoolQuotaSummary } from "./quota.js";
-import {
-  getSessionCacheTracker,
-  resolveSmartTurnDecision,
-  updateSessionCacheTracker
-} from "./smart-router.js";
 
 const EFFORT_SEP = "@@";
 const PROVIDER_SEP = "__";
@@ -39,7 +34,6 @@ const EFFORT_LABELS_EN = {
 
 export const VALID_EFFORTS = new Set([
   "auto",
-  "smart",
   "none",
   "off",
   "minimal",
@@ -345,61 +339,27 @@ export function createEffortDirectAdapter(llm, rawListModels, cfg, runtimeState 
         throw new Error("[dsh-go-effort] ctx.llm.stream is unavailable");
       }
       const sessionId = String(options?.sessionId ?? "").trim();
-      const now = Date.now();
-      const quotaSummary = readQuota(now);
-      const sessionTracker = getSessionCacheTracker(runtimeState, sessionId);
-      const decision = resolveSmartTurnDecision({
-        requestedEffort: decoded.effort,
-        effortOverride: runtimeState.effortOverride,
-        targetModel: decoded.sourceModel,
-        messages: options?.messages,
-        quotaSummary,
-        cacheTracker: sessionTracker,
-        now
-      });
-      runtimeState.lastRouteDecision = {
-        ...decision,
-        targetModel: decoded.sourceModel,
-        updatedAt: now
-      };
-      const effectiveEffort = decision.effort;
+      const override = String(runtimeState?.effortOverride || "auto").toLowerCase();
+      const hasManualOverride = override && override !== "auto" && VALID_EFFORTS.has(override);
+      const effectiveEffort = hasManualOverride ? override : decoded.effort;
       const forwarded = {
         ...options,
         provider: decoded.sourceProvider,
         model: decoded.sourceModel,
         reasoningEffort: effectiveEffort,
-        __dgeSmartRouted: true
+        __dgeEffortApplied: true
       };
       writeLog("stream forwarding", {
         from: options?.model,
         toProvider: forwarded.provider,
         toModel: forwarded.model,
         reasoningEffort: forwarded.reasoningEffort,
-        routeTier: decision.tier,
-        routeReason: decision.reason,
-        cacheAffinityKept: decision.cacheAffinityKept,
-        recommendWebGemini: decision.recommendWebGemini,
+        effortOverride: hasManualOverride ? override : "auto",
         sessionId: sessionId || "(global)"
       });
 
-      let sawErrorFinish = false;
-      let sawOutput = false;
       for await (const chunk of llm.stream(forwarded)) {
-        if (chunk?.type === "finish" && chunk?.reason?.kind === "error") {
-          sawErrorFinish = true;
-        } else if (chunk !== undefined) {
-          sawOutput = true;
-        }
         yield chunk;
-      }
-      if (!sawErrorFinish && sawOutput) {
-        updateSessionCacheTracker(runtimeState, {
-          sessionId,
-          model: forwarded.model,
-          effort: forwarded.reasoningEffort,
-          now: Date.now(),
-          succeeded: true
-        });
       }
     }
   }

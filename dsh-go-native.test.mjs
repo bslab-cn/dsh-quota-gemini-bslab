@@ -137,8 +137,8 @@ test("dsh-go-effort registers native strip, effort cycle, quota panel, and host-
     assert.equal(zhView.title, "额度与档位");
     assert.equal(enView.title, "Quota & Effort");
 
-    const selectRes = quotaPanel.actions["select-effort"]({}, { locale: "zh-CN", value: { value: "smart" } });
-    assert.equal(selectRes.patch.effortValue, "smart");
+    const selectRes = quotaPanel.actions["select-effort"]({}, { locale: "zh-CN", value: { value: "high" } });
+    assert.equal(selectRes.patch.effortValue, "high");
     assert.equal(selectRes.patch.fiveHourDisplay, "100%");
     assert.equal(selectRes.patch.weeklyDisplay, "25%");
     assert.equal(selectRes.patch.families.length, 2);
@@ -225,12 +225,12 @@ test("dsh-go-effort aligns mobile quota strip and panel with weekly-first + cool
     ],
   };
 
-  const stripCooldown = buildStripData({ runtimeState: { effortOverride: "smart" }, summary: cooldownSummary }, "zh-CN");
+  const stripCooldown = buildStripData({ runtimeState: { effortOverride: "auto" }, summary: cooldownSummary }, "zh-CN");
   assert.equal(stripCooldown.tone, "bad");
   assert.match(stripCooldown.text, /周 60%.*冷却中/);
   assert.ok([...stripCooldown.text].length <= 24);
 
-  const panelCooldown = buildQuotaPanelData({ runtimeState: { effortOverride: "smart" }, summary: cooldownSummary }, "zh-CN");
+  const panelCooldown = buildQuotaPanelData({ runtimeState: { effortOverride: "auto" }, summary: cooldownSummary }, "zh-CN");
   assert.equal(panelCooldown.weeklyTone, "bad");
   assert.equal(panelCooldown.fiveHourTone, "bad");
   assert.equal(panelCooldown.inCooldown, true);
@@ -397,7 +397,7 @@ test("dsh-go-effort isolates malformed inputs, deduplicates identical emits, and
 
 test("dsh-go-effort native strip & panel follow active session model family (Codex 87% never shadowed by Google 36%)", () => {
   const host = createFakeBridgeCtx({ withDshGo: true });
-  const runtimeState = { effortOverride: "smart" };
+  const runtimeState = { effortOverride: "auto" };
   const multiSummary = {
     primary: { key: "google", label: "Google (Gemini)", fiveHour: 74, weekly: 36, effectiveFiveHour: 74, effectiveWeekly: 36 },
     families: [

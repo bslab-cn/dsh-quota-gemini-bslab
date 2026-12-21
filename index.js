@@ -8,7 +8,6 @@ import {
   DEFAULT_OMNI_QUOTA_PATH,
   TRAY_QUOTA_PATH,
   createQuotaStateBus,
-  formatCacheWarmthStatus,
   readAgyPoolQuotaSummary,
   readAgyPoolQuotaSummaryAsync,
   formatQuotaMarkdown
@@ -24,13 +23,6 @@ import {
   resolveTargetSourceProviders,
   createEffortDirectAdapter
 } from "./src/effort/adapter.js";
-import {
-  evaluateQuotaPace,
-  extractTurnSignals,
-  getSessionCacheTracker,
-  resolveSmartTurnDecision,
-  updateSessionCacheTracker
-} from "./src/effort/smart-router.js";
 import {
   collectMarkdownFiles,
   handleMdCommand
@@ -66,7 +58,6 @@ import {
 } from "./freefall-screen.js";
 import { registerGoEffortDshGoNative } from "./dsh-go-native.js";
 
-export const EFFORT_MODE_API_PATH = "/api/dsh-go-effort/effort-mode";
 export const QUOTA_API_PATH = "/api/dsh-go-effort/quota";
 
 export {
@@ -74,8 +65,7 @@ export {
   HOST_RELOAD_STREAM_PATH,
   createHostOpsController,
   isAllowedOrigin,
-  installSmartEffortLlmStreamHook,
-  handleEffortModeHttpRequest,
+  installManualEffortLlmStreamHook,
   inferQuotaFamilyFromModel,
   handleQuotaHttpRequest,
   OUTSOURCE_API_PATH,
@@ -99,13 +89,9 @@ export {
   encodeEffortModelId,
   decodeEffortModelId,
   formatEffortLabel,
-  formatCacheWarmthStatus,
   readAgyPoolQuotaSummary,
   formatQuotaMarkdown,
   createEffortDirectAdapter,
-  evaluateQuotaPace,
-  extractTurnSignals,
-  resolveSmartTurnDecision,
   collectMarkdownFiles,
   handleMdCommand
 };
@@ -210,104 +196,6 @@ function sendEffortJson(res, status, data) {
     "cache-control": "no-store"
   });
   res.end(body);
-}
-
-function readEffortJsonBody(req, maxBytes = 16 * 1024) {
-  return new Promise((resolve, reject) => {
-    const chunks = [];
-    let size = 0;
-    let settled = false;
-    const fail = (message, status) => {
-      if (settled) return;
-      settled = true;
-      const err = new Error(message);
-      err.status = status;
-      reject(err);
-    };
-    req.on("data", (chunk) => {
-      if (settled) return;
-      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), "utf8");
-      size += buf.length;
-      if (size > maxBytes) {
-        fail("request body too large", 413);
-        try { req.destroy?.(); } catch {}
-        return;
-      }
-      chunks.push(buf);
-    });
-    req.on("end", () => {
-      if (settled) return;
-      settled = true;
-      const raw = Buffer.concat(chunks).toString("utf8").trim();
-      if (!raw) return resolve({});
-      try {
-        resolve(JSON.parse(raw));
-      } catch {
-        const err = new Error("invalid JSON body");
-        err.status = 400;
-        reject(err);
-      }
-    });
-    req.on("error", (err) => fail(err instanceof Error ? err.message : "read request failed", 400));
-  });
-}
-
-function formatEffortModePayload(runtimeState) {
-  const mode = String(runtimeState?.effortOverride || "auto").toLowerCase();
-  const last = runtimeState?.lastRouteDecision || null;
-  return {
-    ok: true,
-    mode,
-    smartEnabled: mode === "smart",
-    lastDecision: last
-      ? {
-          effort: last.effort || null,
-          tier: last.tier || null,
-          reason: last.reason || "",
-          targetModel: last.targetModel || null,
-          cacheAffinityKept: Boolean(last.cacheAffinityKept),
-          recommendWebGemini: Boolean(last.recommendWebGemini),
-          updatedAt: last.updatedAt || null
-        }
-      : null
-  };
-}
-
-function handleEffortModeHttpRequest(req, res, runtimeState, logFn = () => {}) {
-  if (!isAllowedOrigin(req)) {
-    sendEffortJson(res, 403, { ok: false, error: "forbidden cross-origin request" });
-    return Promise.resolve();
-  }
-  const method = String(req?.method || "GET").toUpperCase();
-  if (method === "GET") {
-    sendEffortJson(res, 200, formatEffortModePayload(runtimeState));
-    return Promise.resolve();
-  }
-  if (method === "POST") {
-    return readEffortJsonBody(req)
-      .then((body) => {
-        let nextMode = "";
-        if (typeof body?.mode === "string" && body.mode.trim()) {
-          nextMode = body.mode.trim().toLowerCase();
-        } else if (typeof body?.enabled === "boolean") {
-          nextMode = body.enabled ? "smart" : "auto";
-        } else {
-          nextMode = runtimeState.effortOverride === "smart" ? "auto" : "smart";
-        }
-        if (!VALID_EFFORTS.has(nextMode)) {
-          sendEffortJson(res, 400, { ok: false, error: `unsupported effort mode: ${nextMode}` });
-          return;
-        }
-        runtimeState.effortOverride = nextMode;
-        logFn("effort mode updated via HTTP", { effortOverride: nextMode });
-        sendEffortJson(res, 200, formatEffortModePayload(runtimeState));
-      })
-      .catch((err) => {
-        sendEffortJson(res, err?.status || 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
-      });
-  }
-  sendEffortJson(res, 405, { ok: false, error: "method not allowed" });
-  return Promise.resolve();
 }
 
 function inferQuotaFamilyFromModel(modelId, providerId = "") {
@@ -418,91 +306,31 @@ async function handleQuotaHttpRequest(req, res, cfg, opts = {}) {
   });
 }
 
-function isAsyncIterable(val) {
-  return Boolean(val && typeof val === "object" && typeof val[Symbol.asyncIterator] === "function");
-}
+const MANUAL_OVERRIDE_EFFORTS = new Set(["low", "medium", "high", "xhigh", "max"]);
 
-function installSmartEffortLlmStreamHook(ctx, cfg, runtimeState, logFn = () => {}) {
+function installManualEffortLlmStreamHook(ctx, cfg, runtimeState, logFn = () => {}) {
   if (!ctx || typeof ctx.on !== "function") return () => {};
   const handler = (llmOptions, next) => {
     const mode = String(runtimeState?.effortOverride || "auto").toLowerCase();
-    if (!llmOptions || typeof llmOptions !== "object" || mode === "auto") {
+    if (!llmOptions || typeof llmOptions !== "object" || mode === "auto" || !MANUAL_OVERRIDE_EFFORTS.has(mode)) {
       return next();
     }
-    if (llmOptions.__dgeSmartRouted || llmOptions.provider === cfg.providerId) {
+    if (llmOptions.__dgeEffortApplied || llmOptions.provider === cfg.providerId) {
       return next();
     }
     const modelId = String(llmOptions.model || "");
     if (!modelId || /orchestrator/i.test(modelId)) {
       return next();
     }
-    const sessionId = String(llmOptions.sessionId || "").trim();
     const requestedEffort = String(llmOptions.reasoningEffort || "medium").toLowerCase();
-    const now = Date.now();
-    const quotaSummary = typeof runtimeState.readQuotaSummary === "function"
-      ? runtimeState.readQuotaSummary(now)
-      : readAgyPoolQuotaSummary(cfg.agyPoolPath, now);
-    const sessionTracker = getSessionCacheTracker(runtimeState, sessionId);
-    const decision = resolveSmartTurnDecision({
-      requestedEffort,
-      effortOverride: mode,
-      targetModel: modelId,
-      messages: llmOptions.messages,
-      quotaSummary,
-      cacheTracker: sessionTracker,
-      now
-    });
-    runtimeState.lastRouteDecision = {
-      ...decision,
-      targetModel: modelId,
-      updatedAt: now
-    };
-    llmOptions.reasoningEffort = decision.effort;
-    logFn("smart effort routed (direct provider)", {
+    llmOptions.reasoningEffort = mode;
+    logFn("manual effort override applied (direct provider)", {
       provider: llmOptions.provider || "(unknown)",
       model: modelId,
       fromEffort: requestedEffort,
-      toEffort: decision.effort,
-      routeTier: decision.tier,
-      routeReason: decision.reason,
-      cacheAffinityKept: decision.cacheAffinityKept,
-      sessionId: sessionId || "(global)"
+      toEffort: mode
     });
-
-    const commitSuccess = () => {
-      updateSessionCacheTracker(runtimeState, {
-        sessionId,
-        model: modelId,
-        effort: decision.effort,
-        now: Date.now(),
-        succeeded: true
-      });
-    };
-
-    const result = next();
-    if (isAsyncIterable(result)) {
-      return (async function* () {
-        let sawErrorFinish = false;
-        let sawOutput = false;
-        for await (const chunk of result) {
-          if (chunk?.type === "finish" && chunk?.reason?.kind === "error") {
-            sawErrorFinish = true;
-          } else if (chunk !== undefined) {
-            sawOutput = true;
-          }
-          yield chunk;
-        }
-        if (!sawErrorFinish && sawOutput) commitSuccess();
-      })();
-    }
-    if (result && typeof result.then === "function") {
-      return result.then((val) => {
-        commitSuccess();
-        return val;
-      });
-    }
-    commitSuccess();
-    return result;
+    return next();
   };
   const off = ctx.on("llm/stream", handler, { global: true });
   return typeof off === "function" ? off : () => {};
@@ -639,7 +467,6 @@ export function apply(ctx, entryConfig = {}) {
       const info = resolveSessionModelInfo(sid);
       return inferQuotaFamilyFromModel(info.model, info.provider);
     },
-    formatCacheWarmth: () => formatCacheWarmthStatus(runtimeState.cacheTracker),
     writeLog
   });
 
@@ -803,7 +630,7 @@ export function apply(ctx, entryConfig = {}) {
   const outsourceDirectQueue = createDirectTurnQueue();
   const offOutsourcePreStep = installOutsourcePreStepHook(ctx, outsourceStore, writeLog, outsourceDirectQueue);
   const offOutsourceLlmStream = installOutsourceLlmStreamHook(ctx, outsourceStore, outsourceDirectQueue, { writeLog });
-  const offSmartEffortStream = installSmartEffortLlmStreamHook(ctx, cfg, runtimeState, writeLog);
+  const offManualEffortStream = installManualEffortLlmStreamHook(ctx, cfg, runtimeState, writeLog);
 
   const commandDisposers = [];
   let commandsSvc = null;
@@ -836,30 +663,25 @@ export function apply(ctx, entryConfig = {}) {
 
     safeRegister({
       name: "effort",
-      description: "查看或切换智能思考/思考强度覆盖（smart 智能调优 | auto 跟随所选 | low|medium|high|xhigh|max）",
-      input: { hint: "<status|smart|auto|low|medium|high|xhigh|max>" },
+      description: "查看或切换手动思考强度覆盖（auto 跟随所选 | low|medium|high|xhigh|max）",
+      input: { hint: "<status|auto|low|medium|high|xhigh|max>" },
       handler: (invocation) => {
         const arg = String(invocation?.rawInput ?? "").trim().toLowerCase();
         if (!arg || arg === "status") {
-          const last = runtimeState.lastRouteDecision;
-          const lastLine = last
-            ? `- 最近一轮路由：\`${last.effort}\`（${last.reason || last.tier || "smart"}）`
-            : `- 最近一轮路由：尚无记录`;
           return {
             kind: "success",
             text: [
               `### 思考强度控制状态`,
               `- 直选分组：**${cfg.providerName}**（\`${cfg.providerId}\`）`,
-              `- 当前模式：\`${runtimeState.effortOverride}\`（\`smart\` 为智能自动调优，\`auto\` 为按所选模型档位执行）`,
-              lastLine,
-              `- 用法：点击输入框右侧「智能思考」按钮，或发送 \`/effort smart\`、\`/effort auto\`、\`/effort low|medium|high|xhigh\`。`
+              `- 当前模式：\`${runtimeState.effortOverride}\`（\`auto\` 为按所选模型档位执行）`,
+              `- 用法：在模型下拉框的「${cfg.providerName}」分组直选，或发送 \`/effort auto\`、\`/effort low|medium|high|xhigh|max\`。`
             ].join("\n")
           };
         }
         if (!VALID_EFFORTS.has(arg)) {
           return {
             kind: "error",
-            text: `不支持的思考档位：\`${arg}\`。可选值：\`smart\` / \`auto\` / \`low\` / \`medium\` / \`high\` / \`xhigh\` / \`max\`。`
+            text: `不支持的思考档位：\`${arg}\`。可选值：\`auto\` / \`low\` / \`medium\` / \`high\` / \`xhigh\` / \`max\`。`
           };
         }
         runtimeState.effortOverride = arg;
@@ -867,11 +689,9 @@ export function apply(ctx, entryConfig = {}) {
         nativeBridge.notifyChange();
         return {
           kind: "success",
-          text: arg === "smart"
-            ? `已开启 **智能思考（\`smart\`）**：将结合任务难度、上轮报错、5 分钟热缓存与额度速度自动升降思考档位（发送 \`/effort auto\` 或点按钮关闭）。`
-            : arg === "auto"
-              ? `已恢复为 \`auto\`：将按你当前所选模型的默认档位直接执行。`
-              : `已将思考强度临时锁定为 **\`${arg}\`**（发送 \`/effort auto\` 恢复）。`
+          text: arg === "auto"
+            ? `已恢复为 \`auto\`：将按你当前所选模型的默认档位直接执行。`
+            : `已将思考强度临时锁定为 **\`${arg}\`**（发送 \`/effort auto\` 恢复）。`
         };
       }
     });
@@ -937,9 +757,8 @@ export function apply(ctx, entryConfig = {}) {
             `- 直选分组：**${adapter.providerInfo().name}**（\`${cfg.providerId}\`），当前已展开 **${models.length}** 个思考档位项`,
             `- 源通道：${runtimeState.lastSourceProviders.map((p) => `\`${p}\``).join("、") || "（等待加载）"}`,
             `- 自动压缩软窗口：\`${cfg.autoCompactWindow > 0 ? cfg.autoCompactWindow.toLocaleString("en-US") : "跟随上游"}\` tokens`,
-            `- 缓存热窗口：${formatCacheWarmthStatus(runtimeState.cacheTracker)}`,
             `- 置顶模型：${cfg.pinModels.map((m) => `\`${m}\``).join("、")}`,
-            `- 当前 \`/effort\` 临时覆盖：\`${runtimeState.effortOverride}\`${runtimeState.lastRouteDecision ? `（最近路由：${runtimeState.lastRouteDecision.tier} · ${runtimeState.lastRouteDecision.reason}）` : ""}`,
+            `- 当前 \`/effort\` 临时覆盖：\`${runtimeState.effortOverride}\``,
             `- 双池切换状态：**${outsourceBadge}**（${outsourceState.onceOnly ? "仅本次" : "持续"} · ${outsourceState.keepHistory ? "留记录" : "临时"} · ${outsourceState.attachProject ? "附带项目" : "项目按需"} · BrowserOS neo ${browserProbe.connected ? "已连接" : "未连接"}）`,
             `- \`/md\` 可读目录：${cfg.mdRoots.map((r) => `\`${r}\``).join("、")}`,
             ``,
@@ -949,7 +768,7 @@ export function apply(ctx, entryConfig = {}) {
             `- 双池切模型：点顶部/底部模型胶囊，直接在「反重力池 / Gemini 网页免费池」间切换模型与思考强度`,
             `- 查额度：发 \`/quota\` 或 \`/go-status\``,
             `- 看文档：发 \`/md\` 列清单，发 \`/md 1\` 直接阅读`,
-            `- 切档位：发 \`/effort smart|low|medium|high|xhigh|auto\`（\`smart\` 开启配额速率+5分钟热缓存自适应档位）`,
+            `- 切档位：发 \`/effort auto|low|medium|high|xhigh|max\``,
             `- 答选择题：看到 \`[1][2][3][4]\` 列表时，手机端直接回复数字如 \`1\` 或 \`1 2\` 即可`
           ].join("\n")
         };
@@ -1047,7 +866,7 @@ export function apply(ctx, entryConfig = {}) {
     writeLog("ctx.commands unavailable; slash commands skipped");
   }
 
-  // Mount HTTP routes for host-ops, effort-mode, quota & outsource state on webServer (gated by DSH connection admission)
+  // Mount HTTP routes for host-ops, quota & outsource state on webServer (gated by DSH connection admission)
   if (typeof ctx.inject === "function") {
     ctx.inject(["webServer", "connection"], (sub) => {
       const webServer = sub?.get?.("webServer") ?? sub?.webServer ?? null;
@@ -1114,22 +933,6 @@ export function apply(ctx, entryConfig = {}) {
           }
         });
       }
-      if (!globalThis.__DSH_GO_EFFORT_MODE_ROUTE__) {
-        globalThis.__DSH_GO_EFFORT_MODE_ROUTE__ = true;
-        const disposeEffortModeRoute = webServer.register({
-          kind: "exact",
-          path: EFFORT_MODE_API_PATH,
-          handler: guardDshRouteHandler(connection, (req, res) => void handleEffortModeHttpRequest(req, res, runtimeState, writeLog))
-        });
-        writeLog("effort-mode HTTP route mounted with DSH connection admission gate", { path: EFFORT_MODE_API_PATH, port: webServer.port ?? null });
-        sub.effect?.(() => () => {
-          globalThis.__DSH_GO_EFFORT_MODE_ROUTE__ = false;
-          try {
-            if (typeof disposeEffortModeRoute === "function") disposeEffortModeRoute();
-            else disposeEffortModeRoute?.dispose?.();
-          } catch {}
-        });
-      }
       if (!globalThis.__DSH_GO_EFFORT_QUOTA_ROUTE__) {
         globalThis.__DSH_GO_EFFORT_QUOTA_ROUTE__ = true;
         const disposeQuotaRoute = webServer.register({
@@ -1186,7 +989,7 @@ export function apply(ctx, entryConfig = {}) {
 
   ctx.effect?.(() => () => {
     try { hostOps.dispose(); } catch {}
-    try { offSmartEffortStream?.(); } catch {}
+    try { offManualEffortStream?.(); } catch {}
     try { offOutsourceLlmStream?.(); } catch {}
     try { offOutsourcePreStep?.(); } catch {}
     if (quotaDebounce) clearTimeout(quotaDebounce);

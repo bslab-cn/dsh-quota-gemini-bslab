@@ -20,10 +20,9 @@ import {
   decodeEffortModelId,
   formatEffortLabel,
   handleMdCommand,
-  handleEffortModeHttpRequest,
+  installManualEffortLlmStreamHook,
   readAgyPoolQuotaSummary,
   formatQuotaMarkdown,
-  formatCacheWarmthStatus,
   createOutsourceStore,
   createDirectTurnQueue,
   installOutsourcePreStepHook,
@@ -34,6 +33,7 @@ import {
   inferQuotaFamilyFromModel,
   handleQuotaHttpRequest
 } from "./index.js";
+import { formatCacheWarmthStatus } from "./src/effort/quota.js";
 import {
   packProjectMaterials,
   packReviewMaterials,
@@ -610,8 +610,8 @@ test("client.js registers dual composer slots cleanly in module loader sandbox",
     }
   });
   const names = registeredSlots.map((s) => s.name);
-  assert.deepEqual(names, ["conversation.input.right", "conversation.input.right", "conversation.input.right", "conversation.input.model.options"]);
-  assert.deepEqual(registeredSlots.map((s) => s.id), ["dge-quota-ring-badge", "dge-smart-effort-pill", "dge-web-gemini-pill", "dge-web-gemini-option"]);
+  assert.deepEqual(names, ["conversation.input.right", "conversation.input.right", "conversation.input.model.options"]);
+  assert.deepEqual(registeredSlots.map((s) => s.id), ["dge-quota-ring-badge", "dge-web-gemini-pill", "dge-web-gemini-option"]);
 
   // Render component functions in sandbox to verify v0.9.0 quota dual ring + preset/continue/handover nodes construct cleanly
   const createEl = (type, props, ...children) => ({ type, props: props || {}, children });
@@ -3646,7 +3646,6 @@ test("inferQuotaFamilyFromModel 与 handleQuotaHttpRequest 精准服务桌面端
 
 test("HTTP 路由强制通过 DSH connection 准入校验（requestRejection / admit）并拒绝无门禁裸奔", () => {
   globalThis.__DSH_GO_EFFORT_HOST_OPS_ROUTE__ = false;
-  globalThis.__DSH_GO_EFFORT_MODE_ROUTE__ = false;
   globalThis.__DSH_GO_EFFORT_QUOTA_ROUTE__ = false;
   globalThis.__DSH_GO_EFFORT_OUTSOURCE_ROUTE__ = false;
 
@@ -3686,7 +3685,7 @@ test("HTTP 路由强制通过 DSH connection 准入校验（requestRejection / a
   });
 
   assert.deepEqual(injectDeps, ["webServer", "connection"]);
-  assert.equal(mounted.length, 6);
+  assert.equal(mounted.length, 5);
 
   for (const r of mounted) {
     let status = 0;
@@ -4021,25 +4020,6 @@ test("第2轮：client.js 轮询单飞、并发乱序防覆盖、切后台静默
     document: fakeDoc,
     fetch(url, init = {}) {
       fetchCalls.push({ url: String(url), method: init.method || "GET", signal: init.signal });
-      if (String(url).startsWith("/api/dsh-go-effort/effort-mode") && (!init.method || init.method === "GET")) {
-        return new Promise((resolve, reject) => {
-          const entry = {
-            url,
-            signal: init.signal,
-            resolve: (payload) => resolve({ ok: true, status: 200, json: async () => payload }),
-            reject
-          };
-          init.signal?.addEventListener?.("abort", () => reject(new Error("aborted")));
-          pendingGets.push(entry);
-        });
-      }
-      if (String(url).startsWith("/api/dsh-go-effort/effort-mode") && init.method === "POST") {
-        return Promise.resolve({
-          ok: true,
-          status: 200,
-          json: async () => ({ ok: true, mode: "smart", smartEnabled: true, lastDecision: null })
-        });
-      }
       if (String(url).startsWith("/api/dsh-go-effort/quota")) {
         return Promise.resolve({
           ok: true,
@@ -4118,38 +4098,7 @@ test("第2轮：client.js 轮询单飞、并发乱序防覆盖、切后台静默
     effect(fn) { appCleanup = fn(); }
   });
 
-  // 1) SmartEffortComposerPill 乱序防覆盖 + 切后台静默 + 卸载清理
-  const smartRt = createHooksRuntime();
-
-  const btn1 = smartRt.render(comps["dge-smart-effort-pill"], {});
-  assert.equal(pendingGets.length, 1, "首次挂载发出 1 次 GET");
-  const slowInitialGet = pendingGets[0];
-
-  // 用户在慢 GET 尚未返回时点击切换（POST -> smartEnabled: true）
-  await btn1.props.onClick();
-  await Promise.resolve();
-  assert.equal(slowInitialGet.signal?.aborted, true, "POST 修改前必须 Abort 在途旧 GET");
-
-  // 模拟旧慢 GET 即使强行 resolve 旧状态（smartEnabled: false），也因 seq 过期绝不回滚覆盖新状态
-  slowInitialGet.resolve({ ok: true, mode: "auto", smartEnabled: false });
-  await new Promise((r) => setTimeout(r, 5));
-  const btnAfterPost = smartRt.getTree();
-  assert.equal(btnAfterPost.props["aria-pressed"], "true", "旧 GET 晚到绝不能覆盖用户刚切换的新状态");
-
-  // 切后台（document.hidden = true）时定时器触发不发任何请求
-  const beforeHiddenCount = fetchCalls.length;
-  fakeDoc.hidden = true;
-  fakeDoc.visibilityState = "hidden";
-  for (const { fn } of intervals.values()) fn();
-  assert.equal(fetchCalls.length, beforeHiddenCount, "后台不可见时轮询必须静默 0 请求");
-
-  // 切回前台触发可见唤醒（visibilitychange）
-  fakeDoc.hidden = false;
-  fakeDoc.visibilityState = "visible";
-  for (const fn of docListeners.get("visibilitychange") || []) fn();
-  assert.ok(fetchCalls.length > beforeHiddenCount, "切回前台应恢复同步刷新");
-
-  // 2) Outsource 双组件共享同 sessionId 单飞去重（2 个组件挂载仅发出 1 次 GET）
+  // 1) Outsource 双组件共享同 sessionId 单飞去重（2 个组件挂载仅发出 1 次 GET）
   const outPillRt = createHooksRuntime();
   const outOptRt = createHooksRuntime();
   const beforeOutCount = fetchCalls.filter((c) => c.url.startsWith("/api/dsh-go-effort/outsource")).length;
@@ -4158,7 +4107,7 @@ test("第2轮：client.js 轮询单飞、并发乱序防覆盖、切后台静默
   const afterOutCount = fetchCalls.filter((c) => c.url.startsWith("/api/dsh-go-effort/outsource")).length;
   assert.equal(afterOutCount - beforeOutCount, 1, "同 sessionId 的双组件并发挂载必须单飞合流为 1 次 GET");
 
-  // 3) QuotaRingComposerBadge 周余量优先防 5h=100% 假象
+  // 2) QuotaRingComposerBadge 周余量优先防 5h=100% 假象
   const quotaRt = createHooksRuntime();
   quotaRt.render(comps["dge-quota-ring-badge"], { sessionId: "session-r2test" });
   await new Promise((r) => setTimeout(r, 10));
@@ -4167,15 +4116,21 @@ test("第2轮：client.js 轮询单飞、并发乱序防覆盖、切后台静默
   assert.ok(badgeBtn.props.className.includes("is-low"), "weekly=8% 必须亮红警报");
   assert.equal(badgeBtn.children[1].children[0], "8%", "5h=100% 但周余量=8% 时，徽章文本必须优先显示 8% 而非 100%");
 
-  // 4) 完整卸载清理：组件 unmount + appCleanup（支持 { dispose } 对象 + EventSource + 定时器 + 监听器全清）
-  smartRt.unmount();
+  // 切后台（document.hidden = true）时定时器触发不发任何请求
+  const beforeHiddenCount = fetchCalls.length;
+  fakeDoc.hidden = true;
+  fakeDoc.visibilityState = "hidden";
+  for (const { fn } of intervals.values()) fn();
+  assert.equal(fetchCalls.length, beforeHiddenCount, "后台不可见时轮询必须静默 0 请求");
+
+  // 3) 完整卸载清理：组件 unmount + appCleanup（支持 { dispose } 对象 + EventSource + 定时器 + 监听器全清）
   outPillRt.unmount();
   outOptRt.unmount();
   quotaRt.unmount();
   appCleanup();
   assert.equal(intervals.size, 0, "卸载后所有 setInterval 必须清空无泄漏");
   assert.equal(docListeners.get("visibilitychange")?.size || 0, 0, "document visibilitychange 监听必须移除");
-  assert.equal(slotDisposeSpy.count, 4, "{ dispose } 对象形式插槽句柄也必须被清理");
+  assert.equal(slotDisposeSpy.count, 3, "{ dispose } 对象形式插槽句柄也必须被清理");
   assert.equal(esClosed, true);
   assert.equal(esRemoved, true);
 });
@@ -4215,7 +4170,7 @@ test("第7轮安全攻防：/md 严格限制 .md 与拦截软链/敏感文件、
     assert.match(okRes.text, /正常文档/);
     fs.rmSync(outsideMd, { force: true });
 
-    // 2. Origin: null / Sec-Fetch-Site: cross-site 在 effort / quota / outsource 全路由返回 403 + nosniff
+    // 2. Origin: null / Sec-Fetch-Site: cross-site 在 quota / outsource 全路由返回 403 + nosniff
     assert.equal(isAllowedOrigin({ headers: { origin: "null" } }), false);
     assert.equal(isAllowedOrigin({ headers: { "sec-fetch-site": "cross-site" } }), false);
     assert.equal(isAllowedOrigin({ headers: { origin: "https://evil.example" } }), false);
@@ -4230,15 +4185,6 @@ test("第7轮安全攻防：/md 严格限制 .md 与拦截软链/敏感文件、
       };
     };
 
-    const rEffort403 = makeRes();
-    await handleEffortModeHttpRequest(
-      { method: "POST", url: "/api/dsh-go-effort/effort-mode", headers: { origin: "null" } },
-      rEffort403,
-      { effortOverride: "auto" },
-    );
-    assert.equal(rEffort403.out.status, 403);
-    assert.equal(rEffort403.out.headers["x-content-type-options"], "nosniff");
-
     const rQuota403 = makeRes();
     await handleQuotaHttpRequest(
       { method: "GET", url: QUOTA_API_PATH, headers: { "sec-fetch-site": "cross-site" } },
@@ -4246,6 +4192,7 @@ test("第7轮安全攻防：/md 严格限制 .md 与拦截软链/敏感文件、
       {},
     );
     assert.equal(rQuota403.out.status, 403);
+    assert.equal(rQuota403.out.headers["x-content-type-options"], "nosniff");
 
     const store = createOutsourceStore({ persistFile: path.join(tmp, "outsource.json") });
     const rOut403 = makeRes();
@@ -4257,14 +4204,6 @@ test("第7轮安全攻防：/md 严格限制 .md 与拦截软链/敏感文件、
     assert.equal(rOut403.out.status, 403);
 
     // 3. 超大 POST 请求体返回 413 Payload Too Large
-    const bigEffortReq = Readable.from([JSON.stringify({ mode: "smart", pad: "x".repeat(20 * 1024) })]);
-    bigEffortReq.method = "POST";
-    bigEffortReq.url = "/api/dsh-go-effort/effort-mode";
-    bigEffortReq.headers = { origin: "http://127.0.0.1:4200" };
-    const rEffort413 = makeRes();
-    await handleEffortModeHttpRequest(bigEffortReq, rEffort413, { effortOverride: "auto" });
-    assert.equal(rEffort413.out.status, 413);
-
     const bigOutReq = Readable.from([JSON.stringify({ enabled: true, pad: "y".repeat(70 * 1024) })]);
     bigOutReq.method = "POST";
     bigOutReq.url = "/api/dsh-go-effort/outsource";
@@ -4448,6 +4387,52 @@ test("额度时间基准黑线（computeQuotaPacing 与 client.js 竖线渲染�
   assert.match(clientCode, /computeClientQuotaPacing/);
   assert.match(clientCode, /fam\.weeklyResetAt,\s*SEVEN_D_WINDOW_MS/);
   assert.match(clientCode, /fam\.fiveHourResetAt,\s*FIVE_H_WINDOW_MS/);
+});
+
+test("手动思考强度覆盖 hook（installManualEffortLlmStreamHook）与直选透传", () => {
+  let registered = null;
+  const ctx = {
+    on(event, fn) {
+      if (event === "llm/stream") registered = fn;
+      return () => { registered = null; };
+    }
+  };
+  const cfg = { providerId: "00-effort-direct" };
+  const runtimeState = { effortOverride: "high" };
+  const off = installManualEffortLlmStreamHook(ctx, cfg, runtimeState);
+  assert.equal(typeof registered, "function");
+
+  // 手动高档覆盖直连模型
+  const optsHigh = { provider: "antigravity", model: "gemini-4-neon", reasoningEffort: "low" };
+  registered(optsHigh, () => "ok");
+  assert.equal(optsHigh.reasoningEffort, "high");
+
+  // 支持 low / medium / high / xhigh / max
+  for (const level of ["low", "medium", "high", "xhigh", "max"]) {
+    runtimeState.effortOverride = level;
+    const o = { provider: "antigravity", model: "gemini-4-carbon", reasoningEffort: "medium" };
+    registered(o, () => "ok");
+    assert.equal(o.reasoningEffort, level);
+  }
+
+  // auto 透传不改写
+  runtimeState.effortOverride = "auto";
+  const optsAuto = { provider: "antigravity", model: "gemini-4-neon", reasoningEffort: "low" };
+  registered(optsAuto, () => "ok");
+  assert.equal(optsAuto.reasoningEffort, "low");
+
+  // 跳过 cfg.providerId 与 orchestrator 模型
+  runtimeState.effortOverride = "xhigh";
+  const optsDirect = { provider: "00-effort-direct", model: "antigravity__gemini-4-neon@@low", reasoningEffort: "low" };
+  registered(optsDirect, () => "ok");
+  assert.equal(optsDirect.reasoningEffort, "low");
+
+  const optsOrch = { provider: "antigravity", model: "gemini-orchestrator", reasoningEffort: "medium" };
+  registered(optsOrch, () => "ok");
+  assert.equal(optsOrch.reasoningEffort, "medium");
+
+  off();
+  assert.equal(registered, null);
 });
 
 

@@ -9,11 +9,9 @@ window.__ModuleLoader__.load({
     const inject = ["slots"];
 
     const API_PATH = "/api/dsh-go-effort/outsource";
-    const EFFORT_API_PATH = "/api/dsh-go-effort/effort-mode";
     const QUOTA_API_PATH = "/api/dsh-go-effort/quota";
     const STYLE_ID = "dsh-go-effort-outsource-style";
     const SYNC_EVENT = "dsh-go-effort:outsource-updated";
-    const EFFORT_SYNC_EVENT = "dsh-go-effort:effort-updated";
     const QUOTA_SYNC_EVENT = "dsh-go-effort:quota-updated";
 
     const FALLBACK_ROLES = [
@@ -1221,217 +1219,6 @@ window.__ModuleLoader__.load({
         );
       }
 
-      function renderBoltIcon(h, size = 13) {
-        return h(
-          "svg",
-          {
-            width: size,
-            height: size,
-            viewBox: "0 0 24 24",
-            fill: "none",
-            stroke: "currentColor",
-            strokeWidth: "2",
-            strokeLinecap: "round",
-            strokeLinejoin: "round",
-            style: { flexShrink: 0 },
-          },
-          h("polygon", { points: "13 2 3 14 12 14 11 22 21 10 12 10 13 2" }),
-        );
-      }
-
-      const EFFORT_ZH_MAP = {
-        low: "低档",
-        medium: "中档",
-        high: "高档",
-        xhigh: "超高档",
-        max: "极高档",
-        minimal: "极低档",
-        none: "关闭",
-        off: "关闭",
-      };
-
-      function formatSmartEffortTitle(state) {
-        const smartOn = Boolean(state?.smartEnabled);
-        const mode = String(state?.mode || "auto").toLowerCase();
-        const last = state?.lastDecision || null;
-        if (smartOn) {
-          if (last && last.effort) {
-            const effLabel = EFFORT_ZH_MAP[String(last.effort).toLowerCase()] || last.effort;
-            const detail = last.reason ? ` · ${last.reason}` : "";
-            return `已开启智能思考（上轮自动选：${effLabel}${detail}），点击关闭`;
-          }
-          return "已开启智能思考：按任务难易、报错与 5 分钟热缓存自动升降档位，点击关闭";
-        }
-        if (mode && mode !== "auto") {
-          const effLabel = EFFORT_ZH_MAP[mode] || mode;
-          return `当前手动锁定思考档位（${effLabel}），点击一键切换为智能思考`;
-        }
-        return "智能思考已关闭（当前按所选模型档位直出），点击一键开启";
-      }
-
-      function SmartEffortComposerPill() {
-        const [state, setState] = useState({ mode: "auto", smartEnabled: false, lastDecision: null });
-        const [busy, setBusy] = useState(false);
-        const mountedRef = useRef(true);
-        const seqRef = useRef(0);
-        const abortRef = useRef(null);
-        const inFlightRef = useRef(null);
-        const mutatingRef = useRef(false);
-        const lastWakeAtRef = useRef(0);
-
-        const fetchMode = useCallback(async (force = false) => {
-          if (!force && mutatingRef.current) return null;
-          if (!force && inFlightRef.current) return inFlightRef.current;
-          if (force && abortRef.current) {
-            try { abortRef.current.abort(); } catch {}
-          }
-          const seq = ++seqRef.current;
-          const controller = createAbortController();
-          abortRef.current = controller;
-          const task = (async () => {
-            try {
-              const init = {
-                method: "GET",
-                credentials: "same-origin",
-                cache: "no-store",
-              };
-              if (controller?.signal) init.signal = controller.signal;
-              const res = await fetch(EFFORT_API_PATH, init);
-              if (!res.ok) return null;
-              const json = await res.json();
-              if (mountedRef.current && seq === seqRef.current && json && json.ok) {
-                setState({
-                  mode: json.mode || "auto",
-                  smartEnabled: Boolean(json.smartEnabled),
-                  lastDecision: json.lastDecision || null,
-                });
-                lastWakeAtRef.current = Date.now();
-              }
-              return json;
-            } catch {
-              return null;
-            } finally {
-              if (inFlightRef.current === task) inFlightRef.current = null;
-              if (abortRef.current === controller) abortRef.current = null;
-            }
-          })();
-          inFlightRef.current = task;
-          return task;
-        }, []);
-
-        useEffect(() => {
-          mountedRef.current = true;
-          fetchMode(false);
-          const onSync = (ev) => {
-            if (!mountedRef.current) return;
-            const detail = ev?.detail;
-            if (detail && detail.ok) {
-              seqRef.current += 1;
-              setState({
-                mode: detail.mode || "auto",
-                smartEnabled: Boolean(detail.smartEnabled),
-                lastDecision: detail.lastDecision || null,
-              });
-            } else {
-              fetchMode(false);
-            }
-          };
-          const onWakeRefresh = () => {
-            if (!mountedRef.current || !isPageVisible()) return;
-            const now = Date.now();
-            if (now - lastWakeAtRef.current < 2000) return;
-            lastWakeAtRef.current = now;
-            fetchMode(false);
-          };
-          const onVisibility = () => {
-            if (isPageVisible()) onWakeRefresh();
-          };
-          const timer = window.setInterval(() => {
-            if (mountedRef.current && isPageVisible()) {
-              fetchMode(false);
-            }
-          }, 15000);
-          window.addEventListener(EFFORT_SYNC_EVENT, onSync);
-          window.addEventListener("focus", onWakeRefresh);
-          if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
-            document.addEventListener("visibilitychange", onVisibility);
-          }
-          return () => {
-            mountedRef.current = false;
-            try { abortRef.current?.abort(); } catch {}
-            inFlightRef.current = null;
-            window.clearInterval(timer);
-            window.removeEventListener(EFFORT_SYNC_EVENT, onSync);
-            window.removeEventListener("focus", onWakeRefresh);
-            if (typeof document !== "undefined" && typeof document.removeEventListener === "function") {
-              document.removeEventListener("visibilitychange", onVisibility);
-            }
-          };
-        }, [fetchMode]);
-
-        const toggleSmart = useCallback(async () => {
-          if (busy) return;
-          const nextEnabled = !state.smartEnabled;
-          const prev = state;
-          mutatingRef.current = true;
-          try { abortRef.current?.abort(); } catch {}
-          const seq = ++seqRef.current;
-          setBusy(true);
-          setState({
-            ...prev,
-            mode: nextEnabled ? "smart" : "auto",
-            smartEnabled: nextEnabled,
-          });
-          try {
-            const res = await fetch(EFFORT_API_PATH, {
-              method: "POST",
-              credentials: "same-origin",
-              headers: { "content-type": "application/json" },
-              body: JSON.stringify({ enabled: nextEnabled }),
-            });
-            const json = await res.json().catch(() => null);
-            if (mountedRef.current && seq === seqRef.current) {
-              if (res.ok && json && json.ok) {
-                const updated = {
-                  ok: true,
-                  mode: json.mode || (nextEnabled ? "smart" : "auto"),
-                  smartEnabled: Boolean(json.smartEnabled),
-                  lastDecision: json.lastDecision || null,
-                };
-                setState({
-                  mode: updated.mode,
-                  smartEnabled: updated.smartEnabled,
-                  lastDecision: updated.lastDecision,
-                });
-                window.dispatchEvent(new CustomEvent(EFFORT_SYNC_EVENT, { detail: updated }));
-              } else {
-                setState(prev);
-              }
-            }
-          } catch {
-            if (mountedRef.current && seq === seqRef.current) {
-              setState(prev);
-            }
-          } finally {
-            mutatingRef.current = false;
-            if (mountedRef.current) setBusy(false);
-          }
-        }, [busy, state]);
-
-        return h(
-          "button",
-          {
-            type: "button",
-            className: `dge-pill-btn${state.smartEnabled ? " is-web-active" : ""}`,
-            title: formatSmartEffortTitle(state),
-            "aria-pressed": state.smartEnabled ? "true" : "false",
-            onClick: toggleSmart,
-          },
-          renderBoltIcon(h, 12),
-          h("span", null, "智思"),
-        );
-      }
-
       const FIVE_H_WINDOW_MS = 5 * 3_600_000;
       const SEVEN_D_WINDOW_MS = 7 * 24 * 3_600_000;
 
@@ -2020,7 +1807,7 @@ window.__ModuleLoader__.load({
         );
       }
 
-      return { QuotaRingComposerBadge, SmartEffortComposerPill, WebGeminiComposerPill, WebGeminiModelOption };
+      return { QuotaRingComposerBadge, WebGeminiComposerPill, WebGeminiModelOption };
     }
 
     function apply(ctx) {
@@ -2183,22 +1970,6 @@ window.__ModuleLoader__.load({
             pushDisposer(disposers, offQuota);
           } catch (err) {
             console.warn("[dsh-go-effort] failed to mount dge-quota-ring-badge slot:", err);
-          }
-
-          try {
-            const offSmart = ctx.slots.inject("conversation.input.right", () =>
-              ctx.slots.register(
-                {
-                  name: "conversation.input.right",
-                  id: "dge-smart-effort-pill",
-                  order: 38,
-                },
-                comps.SmartEffortComposerPill,
-              ),
-            );
-            pushDisposer(disposers, offSmart);
-          } catch (err) {
-            console.warn("[dsh-go-effort] failed to mount dge-smart-effort-pill slot:", err);
           }
 
           try {

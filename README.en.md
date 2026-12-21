@@ -4,7 +4,7 @@
 >
 > *Renamed from `dsh-go-effort` to `dsh-quota-gemini-bslab` as part of the BSLab DSH plugin suite; internal routes and DSH Go mobile integrations remain 100% compatible.*
 >
-> **Unified AI Quota Meter, Reasoning-Effort Router & Free 600K Gemini Hub for DeepSeek Harness (DSH) & DSH Go** — built for **Google Antigravity, Claude Code, OpenAI Codex, and Free Gemini**.
+> **Unified AI Quota Meter, Reasoning-Effort Selector & Free 600K Gemini Hub for DeepSeek Harness (DSH) & DSH Go** — built for **Google Antigravity, Claude Code, OpenAI Codex, and Free Gemini**.
 
 ---
 
@@ -13,7 +13,7 @@
 | Module | What It Solves | Key Capabilities |
 | :--- | :--- | :--- |
 | **Dual-Ring 5h / Weekly Quota Meter** | 5-hour quota looks 100% full while the weekly pool is already empty | Native 18×18 concentric ring in composer (**outer = 5h, inner = weekly**), battery color thresholds, exact reset countdown popover across **Antigravity / Gemini / Claude Code / Codex / OpenAI**, plus **DSH Go** mobile sync |
-| **Smart Reasoning Effort & Cache Guard** | Burning high effort on simple prompts or breaking prompt prefix cache | One-tap `Smart Effort` (`/effort smart`) adapts effort by task complexity, prior tool errors, burn rate, and a 5-minute prefix cache-affinity guard; includes direct reasoning-effort model picker |
+| **Manual Reasoning Effort Picker** | Upstream model catalogs hide thinking effort tiers | Direct `reasoning-effort` model picker group plus `/effort auto\|low\|medium\|high\|xhigh\|max` manual overrides |
 | **Free 600K Gemini Desktop / Web Engine** | Long-doc reviews and deep research drain paid weekly quotas | Priority routing to official **Gemini.app Desktop** (up to 600K chars per session with 4-layer UI drift defense) with automatic fallback to **BrowserOS neo** Web Gemini; zero-dependency PDF/DOCX/XLSX/PPTX extraction, incremental streaming, and anti-refusal retry |
 | **Remote Host Maintenance (`/dsh-host`)** | Upgrading or restarting desktop DSH from mobile kills active runs | Remote status check, zero-downtime UI reload, graceful wait-for-idle restart (`restart wait`), cancel queue, and checkpoint-preserving force restart (`restart force`) |
 | **Cross-Device Slash Commands** | Fast inspection on both Desktop and DSH Go mobile | `/quota`, `/go-status`, `/effort`, `/web` (`/web-gemini`), `/dsh-host`, `/md` paginated Markdown reader, and automatic `/compact` bridge |

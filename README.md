@@ -4,9 +4,9 @@
 >
 > *原包名 `dsh-go-effort` 全新升级更名为 `dsh-quota-gemini-bslab`（BSLab 系列插件）；内部路由与 DSH Go 手机端 100% 向下兼容。*
 >
-> **面向 Antigravity、Claude Code、Codex 与 Free Gemini 的 DeepSeek Harness (DSH) & DSH Go 双端额度与算力中枢** — 内外双环 5 小时/周池余量监控与精确重置倒计时、配额与热缓存双感知智能思考路由、免费谷歌 Gemini 桌面端/网页端 60 万字符零消耗直通引擎（4 层抗改版防线）、电脑端远程维护（`/dsh-host`）与长文阅读。
+> **面向 Antigravity、Claude Code、Codex 与 Free Gemini 的 DeepSeek Harness (DSH) & DSH Go 双端额度与算力中枢** — 内外双环 5 小时/周池余量监控与精确重置倒计时、手动思考强度直选与覆盖、免费谷歌 Gemini 桌面端/网页端 60 万字符零消耗直通引擎（4 层抗改版防线）、电脑端远程维护（`/dsh-host`）与长文阅读。
 >
-> **Unified Quota Meter, Reasoning-Effort Router & Free 600K Gemini Hub for DeepSeek Harness & DSH Go** — dual-ring 5h/weekly quota for Antigravity, Claude Code, Codex & Gemini, smart effort toggle, free Gemini Desktop/Web dual-channel engine, and remote host ops.
+> **Unified Quota Meter, Reasoning-Effort Selector & Free 600K Gemini Hub for DeepSeek Harness & DSH Go** — dual-ring 5h/weekly quota for Antigravity, Claude Code, Codex & Gemini, manual reasoning-effort controls, free Gemini Desktop/Web dual-channel engine, and remote host ops.
 
 ---
 
@@ -15,7 +15,7 @@
 | 模块 | 解决的痛点 | 核心能力 |
 | :--- | :--- | :--- |
 | **内外双环 AI 余量徽章 + 动态多池融合（v0.10.0）** | 5 小时余量看着满，周池早就见底一用就撞墙；多账号/多工具余量分散难看 | 桌面端底栏原生 18×18 双层同心环（**外环 5 小时 / 内环周总额度**）+ 电量三色阶 + 点开看 **Antigravity / Gemini / Claude Code / Codex / OpenAI** 全家族双条与**精确重置倒计时**（独立 Claude 真余量自动去重取代）；原生接入 **DSH Go 手机端协议 v1** 绘制同款双环 |
-| **「智思」一键药丸 + 热缓存四级路由** | 简单活烧高思考浪费额度、乱切档位击穿前缀缓存 | 底栏 `智思` 开关（`/effort smart`）综合任务复杂度、上轮工具报错、**配额消耗速率**与 **5 分钟前缀热缓存粘性保护** 自动升降档；附 `★ 思考强度直选` 置顶分组 |
+| **★ 思考强度直选 & `/effort` 手动覆盖** | 上游模型列表不显示思考强度档位、切换不便 | 自动展开 `★ 思考强度直选` 置顶分组并补全 `reasoning` 元数据；支持 `/effort auto\|low\|medium\|high\|xhigh\|max` 手动切换 |
 | **「网页池」600K 零消耗双通道直通（4 层抗改版防线）** | 深度调研/长文档审稿太费主池周额度、网页版又爱闷机子或拒答 | **官方桌面端 Gemini.app 优先（支持 60 万字符同会话分批投喂 + 4 层抗改版兜底）+ 专属浏览器 BrowserOS neo 自动备用**；内置 PDF/Office 零依赖正文提取、L0 项目骨架脱敏打包、**6 秒思考心跳与真增量流式**、罐头拒答识别重试、续聊原网页与防爆窗命令行托管 |
 | **电脑端 DSH 远程维护（`/dsh-host`）** | 人在外面用手机端想升级或重启电脑端，怕一重启把跑了一半的任务杀掉 | 远程检查更新、零打断软刷新界面、**不打断排队等空闲自动重启（`restart wait`）**、取消排队、以及**强制重启并断点自动续跑（`restart force`）**，与 DSH Go 手机端维护页原生联动 |
 | **双端实用斜杠工具集** | 手机端/桌面端查余量、看长文档、压缩上下文反复折腾 | 集成 `/quota`、`/go-status`、`/md`（原生排版+翻页+目录）、`/effort`、`/web`、`/dsh-host` 以及原生 `/compact` 缺失时的自动桥接 |
@@ -30,12 +30,9 @@
 - **全家族详情弹窗与重置倒计时**：点击小环即弹出全家族明细，一屏展示 Google (Gemini) / Anthropic (Claude) / OpenAI 各家族的 5 小时池与周池双进度条及**精确重置倒计时**，自动感应并置顶高亮当前会话所用模型池；
 - **零额外轮询驱动手机端双环**：后端直接读取本机 `~/.dsh/agy-accounts/pool.json`，将双池余量与倒计时透传至模型分组元数据，配合 **DSH Go 手机端** 无缝绘制同款双环与倒计时。
 
-### 2. 底栏「智思」一键药丸开关 & ★ 思考强度直选
-- **配额速率 + 热缓存粘性双感知四级智能路由（`/effort smart`）**：
-  - 自动提取当前轮次任务复杂度信号与上轮工具/测试报错信号（上轮报错时自动升档排雷）；
-  - 实时评估 5 小时与周池消耗速率，在额度偏紧的纯分析回合主动提示切至免费网页双子星池；
-  - 内置 **5 分钟前缀热缓存粘性保护（Cache-Affinity Guard）**：处于热缓存窗口内且配额未告警时保持同档位不乱跳，避免击穿昂贵的前缀缓存；
-- **思考强度直选分组（`00-effort-direct`）**：自动展开本机通道下支持思考强度的模型档位（低 / 中 / 高 / 超高），置顶常用主力模型（默认 `gemini-4-neon`、`gemini-4-carbon`、`gemini-helium`），并自动补全上游目录缺失的 `reasoning` 元数据。
+### 2. ★ 思考强度直选 & `/effort` 手动覆盖
+- **思考强度直选分组（`00-effort-direct`）**：自动展开本机通道下支持思考强度的模型档位（低 / 中 / 高 / 超高），置顶常用主力模型（默认 `gemini-4-neon`、`gemini-4-carbon`、`gemini-helium`），并自动补全上游目录缺失的 `reasoning` 元数据；
+- **手动临时覆盖（`/effort`）**：随时发送 `/effort low|medium|high|xhigh|max` 临时锁定思考强度，发送 `/effort auto` 恢复跟随所选模型默认档位。
 
 ### 3. 底栏「网页池」胶囊：官方桌面端 600K 优先 + 网页版防拒答流式直通引擎
 - **双通道自动接力（0 消耗反重力额度）**：
@@ -67,7 +64,7 @@
 | :--- | :--- |
 | `/quota` | 一屏表格展示各模型家族 5 小时额度、周总额度与精确重置倒计时 |
 | `/go-status` | 一屏总览插件状态、5 分钟热缓存窗口、双池通道状态与全家族额度 |
-| `/effort <模式>` | `status` / `smart`（智能四级路由）/ `auto` / `low` / `medium` / `high` / `xhigh` / `max` |
+| `/effort <模式>` | `status` / `auto` / `low` / `medium` / `high` / `xhigh` / `max` |
 | `/web` 或 `/web-gemini` | 支持 `/web plan`、`/web review`、`/web research`、`/web ch`、`/web continue`、`/web latest`、`/web fetch <pageId>`、`/web doctor`、`/web transport=auto\|desktop\|web`、`/web off` |
 | `/dsh-host <动作>` | `status` / `reload` / `restart wait` / `restart force` / `cancel` |
 | `/md [序号]` | 列出授权目录与当前工作区最近修改的 `.md` 文档，支持 `/md 1` 原生排版阅读、`/md 1 p2` 翻页、`/md toc 1` 查看目录 |
@@ -126,7 +123,7 @@ npm test
 
 ## 安全说明 / Security
 
-- **全路由强制连接准入校验**：全部 5 条后端 HTTP 接口（`/api/dsh-go-effort/effort-mode`、`/api/dsh-go-effort/quota`、`/api/dsh-go-effort/outsource`、`/api/dsh-go-effort/host-ops`、`/api/dsh-go-effort/host-reload-stream`）均强制接入 DSH 宿主连接准入层（`connection.requestRejection(req)` / `connection.admit(req)`）；若宿主缺少 `connection` 服务则直接跳过挂载，未认证或跨站请求返回 `401` / `403`；
+- **全路由强制连接准入校验**：全部后端 HTTP 接口（`/api/dsh-go-effort/quota`、`/api/dsh-go-effort/outsource`、`/api/dsh-go-effort/host-ops`、`/api/dsh-go-effort/host-reload-stream`、`/api/dsh-go-effort/freefall-screen`）均强制接入 DSH 宿主连接准入层（`connection.requestRejection(req)` / `connection.admit(req)`）；若宿主缺少 `connection` 服务则直接跳过挂载，未认证或跨站请求返回 `401` / `403`；
 - **脱敏打包与重启保护**：外包项目材料打包前自动执行敏感密钥与凭证脱敏；远程维护接口默认拦截存在在途任务时的硬重启，防止误杀正在运行的会话。
 
 ---
@@ -137,7 +134,7 @@ npm test
 
 | 组件 | 核心定位 | 与本插件的协同方式 |
 | :--- | :--- | :--- |
-| **[dsh-quota-gemini-bslab](https://github.com/bslab-cn/dsh-quota-gemini-bslab)**（本插件） | 双环 AI 额度/用量、智能思考、免费双子星 600K 直通与远程控制 | 负责模型层算力调度、双池余量透传、`/compact` 统一桥接与 `/dsh-host` 远程运维后端 |
+| **[dsh-quota-gemini-bslab](https://github.com/bslab-cn/dsh-quota-gemini-bslab)**（本插件） | 双环 AI 额度/用量、手动思考强度直选、免费双子星 600K 直通与远程控制 | 负责模型层算力调度、双池余量透传、`/compact` 统一桥接与 `/dsh-host` 远程运维后端 |
 | **[dsh-compact-preview-bslab](https://github.com/bslab-cn/dsh-compact-preview-bslab)** | 上下文压缩、预览、侧栏置顶与办公文档直开全家桶 | 底栏按钮并排零冲突；共享 `/md` 长文阅读入口；将 `/compact` 桥接交由本插件统一维护 |
 | **[dsh-image-video-canvas-bslab](https://github.com/bslab-cn/dsh-image-video-canvas-bslab)** | 五通道多引擎 AI 生图与视频无限画布 | 共用本机 `BrowserOS neo` 通道习惯，形成“文稿/代码推理省额度 + 视觉/视频无限画布创作”全能工作台 |
 | **DSH Go 手机端** | 移动端远程连接与随身协作 | 直接消费本插件透传的双池余量与倒计时绘制同款双环，并直连 `/api/dsh-go-effort/host-ops` 与 `/outsource` 实现手机端双池切换与远程排队重启 |
