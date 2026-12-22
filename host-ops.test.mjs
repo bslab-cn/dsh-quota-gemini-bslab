@@ -848,6 +848,16 @@ test("dsh-host probe returns flat non-sensitive JSON with stable processBootId a
     assert.equal(resEx.kind, "success");
     assert.equal(JSON.parse(resEx.text).activeSessionsCount, 1);
 
+    // Muscle Go executes commands outside the running turn. Its caller must be counted too.
+    const mobileProbe = await ctrl1.handleSlashCommand({ rawInput: "probe --all-sessions", sessionId: "s-caller" });
+    assert.equal(JSON.parse(mobileProbe.text).activeSessionsCount, 2);
+    const mobileWait = await ctrl1.handleSlashCommand({ rawInput: "restart wait --all-sessions", sessionId: "s-caller" });
+    assert.match(mobileWait.text, /不打断排队重启/);
+    const pending = JSON.parse((await ctrl1.handleSlashCommand({rawInput: "probe --all-sessions"})).text);
+    assert.equal(pending.pendingRestartRemainingCount, 2);
+    ctrl1.cancelPendingRestart();
+    assert.equal(spawnCalls, 0);
+
     // 3. reloadSeq and connectedUiClients reflect live SSE client and reload
     const fakeRes = { writeHead() {}, write() {}, end() {} };
     ctrl1.handleReloadStream({ method: "GET", headers: {}, on() {} }, fakeRes);

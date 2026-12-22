@@ -1957,6 +1957,10 @@ export function createHostOpsController({
     const sub = parts[0] || "status";
     const sessionId = invocation?.sessionId ?? invocation?.session?.id ?? null;
 
+    // Maintenance from a phone can run alongside an existing turn in the calling session.
+    // Keep the usual interactive slash-command behavior unless the client opts into counting it.
+    const excludeSessionId = parts.includes("--all-sessions") ? null : sessionId;
+
     if (sub === "lan-ticket" || sub === "lan-file") {
       const targetPath = rawOriginal.replace(/^\S+\s*/, "").trim();
       const ticket = await lanTransfer.issueTicket(targetPath);
@@ -1965,7 +1969,7 @@ export function createHostOpsController({
 
     if (sub === "probe") {
       const now = nowFn();
-      const activeSessions = countActiveSessions(ctx, sessionId, { includeWebGeminiQueue });
+      const activeSessions = countActiveSessions(ctx, excludeSessionId, { includeWebGeminiQueue });
       const pendingSnapshot = getPendingRestartSnapshot(now);
       const currentVersion = readCurrentVersionNoSubprocess(appPath);
       return {
@@ -2066,12 +2070,12 @@ export function createHostOpsController({
         force,
         waitForIdle,
         autoResume: !noResume,
-        excludeSessionId: sessionId
+        excludeSessionId
       });
       return { kind: res.ok ? "success" : "error", text: res.message };
     }
 
-    const st = await getStatus({ checkUpdate: true, excludeSessionId: sessionId });
+    const st = await getStatus({ checkUpdate: true, excludeSessionId });
     const lines = [
       `**电脑端 DSH 状态（${st.hostName}）**`,
       `- 当前版本：\`${st.currentVersion || "未知"}\`（通道：${st.channel}）`,
