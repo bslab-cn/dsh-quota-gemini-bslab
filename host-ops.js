@@ -720,7 +720,10 @@ export function resolveMainAppPid({ appPath = DEFAULT_APP_PATH, appName = "DeepS
   if (process.platform !== "darwin") return null;
   const exactBin = `${String(appPath ?? DEFAULT_APP_PATH).replace(/\/+$/, "")}/Contents/MacOS/${String(appName ?? "DeepSeek Harness").trim()}`;
   try {
-    const out = execFileSync("/bin/ps", ["-eo", "pid=,args="], { encoding: "utf8", timeout: 2500 });
+    // With a C locale macOS ps escapes non-ASCII bytes in application paths.
+    const out = execFileSync("/bin/ps", ["-eo", "pid=,args="], {
+      encoding: "utf8", timeout: 2500, env: { ...process.env, LC_ALL: "en_US.UTF-8" }
+    });
     const candidates = [];
     for (const line of out.split(/\r?\n/)) {
       const m = line.match(/^\s*(\d+)\s+(.+?)\s*$/);
@@ -737,6 +740,18 @@ export function resolveMainAppPid({ appPath = DEFAULT_APP_PATH, appName = "DeepS
   } catch {
     return null;
   }
+}
+
+// macOS open passes its environment on to the application, including on -n.
+// The DSH plugin runs inside an Electron Node child. Its runtime mode and IPC
+// channel belong to that child only, never to a new desktop application.
+function desktopRestartEnvironment() {
+  const env = { ...process.env };
+  for (const key of [
+    "ELECTRON_RUN_AS_NODE", "ELECTRON_NO_ASAR", "NODE_CHANNEL_FD",
+    "NODE_CHANNEL_SERIALIZATION_MODE", "NODE_UNIQUE_ID", "DSH_CLIENT_VERSION"
+  ]) delete env[key];
+  return env;
 }
 
 /**
@@ -772,7 +787,8 @@ export function buildDetachedRestartScript({
   const appleScriptName = escapeAppleScriptString(rawAppName);
   return [
     `EXACT_BIN=${qExactBin}`,
-    `find_main_pids() { ps -eo pid=,args= | awk -v bin="$EXACT_BIN" '{ pid=$1; sub(/^[[:space:]]*[0-9]+[[:space:]]+/, ""); if ($0 == bin) print pid }'; }`,
+    `[ -x /usr/bin/open ] && [ -f "$EXACT_BIN" ] && [ -x "$EXACT_BIN" ] || exit 1`,
+    `find_main_pids() { LC_ALL=en_US.UTF-8 /bin/ps -eo pid=,args= | /usr/bin/awk -v bin="$EXACT_BIN" '{ pid=$1; sub(/^[[:space:]]*[0-9]+[[:space:]]+/, ""); if ($0 == bin) print pid }'; }`,
     `sleep ${safeDelay}`,
     safeMainPid
       ? `TARGET_PIDS="${safeMainPid}"`
@@ -795,10 +811,15 @@ export function buildDetachedRestartScript({
     `  fi`,
     `done`,
     `sleep ${safeRelaunchPause}`,
-    `/usr/bin/open -a ${qPath} >/dev/null 2>&1 || true`,
+    `/usr/bin/open -g -a ${qPath} >/dev/null 2>&1 || /usr/bin/logger -t dsh-host "Desktop launch request failed"`,
     `sleep ${safeVerifyDelay}`,
     `if [ -z "$(find_main_pids)" ]; then`,
-    `  /usr/bin/open -n -a ${qPath} >/dev/null 2>&1 || true`,
+    `  /usr/bin/open -g -n -a ${qPath} >/dev/null 2>&1 || /usr/bin/logger -t dsh-host "Desktop retry request failed"`,
+    `  sleep ${safeVerifyDelay}`,
+    `  if [ -z "$(find_main_pids)" ]; then`,
+    `    /usr/bin/logger -t dsh-host "Desktop main process missing after two launch attempts"`,
+    `    exit 1`,
+    `  fi`,
     `fi`
   ].join("\n");
 }
@@ -1040,7 +1061,7 @@ export function createHostOpsController({
       const child = spawnImpl("/bin/sh", ["-c", script], {
         detached: true,
         stdio: "ignore",
-        env: { ...process.env }
+        env: desktopRestartEnvironment()
       });
       child?.unref?.();
     }

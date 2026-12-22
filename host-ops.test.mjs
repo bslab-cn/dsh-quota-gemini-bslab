@@ -49,9 +49,55 @@ test("buildDetachedRestartScript contains graceful quit, exact main PID handling
   const script = buildDetachedRestartScript({ appPath: "/Applications/DeepSeek Harness.app", mainPid: 27344 });
   assert.match(script, /tell application "DeepSeek Harness" to quit/);
   assert.match(script, /TARGET_PIDS="27344"/);
-  assert.match(script, /open -a '\/Applications\/DeepSeek Harness\.app'/);
+  assert.match(script, /open -g -a '\/Applications\/DeepSeek Harness\.app'/);
+  assert.match(script, /open -g -n -a '\/Applications\/DeepSeek Harness\.app'/);
+  const preflight = script.indexOf('[ -x "$EXACT_BIN" ]');
+  assert.ok(preflight >= 0 && preflight < script.indexOf("osascript"));
+  assert.match(script, /Desktop main process missing after two launch attempts/);
   assert.match(script, /if \[ -z "\$\(find_main_pids\)" \]; then/);
   assert.doesNotMatch(script, /pgrep -x/);
+});
+
+test("desktop restart drops Electron worker mode and IPC without changing the host environment", () => {
+  const fakeApp = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-restart-env-"));
+  const flags = {
+    ELECTRON_RUN_AS_NODE: "1", ELECTRON_NO_ASAR: "1", NODE_CHANNEL_FD: "3",
+    NODE_CHANNEL_SERIALIZATION_MODE: "json", NODE_UNIQUE_ID: "1", DSH_CLIENT_VERSION: "test"
+  };
+  const prior = Object.fromEntries(Object.keys(flags).map(k => [k, process.env[k]]));
+  const captured = [];
+  const c = createHostOpsController({
+    appPath: fakeApp, resumeQueuePath: null, autoResumeConfigPath: null, displaySleepConfigPath: null,
+    displaySleepPollMs: 0, resumeBootDelayMs: -1, includeWebGeminiQueue: false,
+    resolveMainAppPidFn: () => null,
+    spawnImpl(cmd, args, opts) {
+      captured.push({ cmd, args, opts });
+      return { unref() {} };
+    }
+  });
+  try {
+    Object.assign(process.env, flags);
+    assert.equal(c.triggerRestart({ force: true }).scheduled, true);
+    assert.equal(captured.length, 1);
+    const { cmd, args, opts } = captured[0];
+    assert.equal(cmd, "/bin/sh");
+    assert.equal(args[0], "-c");
+    assert.equal(opts.detached, true);
+    for (const key of Object.keys(flags)) {
+      assert.equal(Object.hasOwn(opts.env, key), false, key);
+      assert.equal(process.env[key], flags[key], key);
+    }
+    for (const key of ["HOME", "PATH", "LANG", "HTTPS_PROXY", "NO_PROXY"]) {
+      assert.ok(opts.env[key] === process.env[key], key);
+    }
+  } finally {
+    for (const [key, value] of Object.entries(prior)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    c.dispose();
+    fs.rmdirSync(fakeApp);
+  }
 });
 
 test("createHostOpsController blocks restart when sessions active unless forced, and throttles repeats", async () => {
