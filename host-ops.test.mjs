@@ -716,3 +716,246 @@ test("graceful DSH restart (disposed turn/end & agent/error) preserves checkpoin
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("dsh-host probe returns flat non-sensitive JSON with stable processBootId and no side effects", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-host-probe-"));
+  const fakeApp = path.join(tmpDir, "DeepSeek Harness.app");
+  const cacheDir = path.join(tmpDir, "cache");
+  const autoResumeConfigPath = path.join(tmpDir, "auto-resume.json");
+  const displaySleepConfigPath = path.join(tmpDir, "display-sleep.json");
+  fs.mkdirSync(path.join(fakeApp, "Contents", "Resources"), { recursive: true });
+  fs.writeFileSync(
+    path.join(fakeApp, "Contents", "Info.plist"),
+    `<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleShortVersionString</key><string>0.2.9</string></dict></plist>`
+  );
+  fs.writeFileSync(displaySleepConfigPath, JSON.stringify({ enabled: false }), "utf8");
+
+  let now = 1_700_000_000_000;
+  let spawnCalls = 0;
+  let fetchCalls = 0;
+  let displayProbeCalls = 0;
+  let sleepCalls = 0;
+  let wakeCalls = 0;
+
+  const expectedKeys = [
+    "activeSessionsCount",
+    "autoResumeEnabled",
+    "connectedUiClients",
+    "currentVersion",
+    "dshHostOps",
+    "pendingRestartActive",
+    "pendingRestartRemainingCount",
+    "pendingRestartWaitedSec",
+    "processBootId",
+    "reloadSeq",
+    "restarting"
+  ];
+
+  const makeOpts = (ctx) => ({
+    ctx,
+    appPath: fakeApp,
+    cacheDir,
+    resumeQueuePath: null,
+    autoResumeConfigPath,
+    displaySleepConfigPath,
+    displaySleepPollMs: 0,
+    resumeBootDelayMs: -1,
+    includeWebGeminiQueue: false,
+    drainPollMs: 60_000,
+    drainQuietMs: 3_000,
+    nowFn: () => now,
+    spawnImpl: () => {
+      spawnCalls += 1;
+      return { unref() {} };
+    },
+    fetchImpl: async () => {
+      fetchCalls += 1;
+      throw new Error("probe must not call fetch");
+    },
+    probeDisplayStateFn: async () => {
+      displayProbeCalls += 1;
+      return { ok: true, count: 1, anyAwake: true, screenLocked: false, displays: [] };
+    },
+    probeHidIdleSecFn: async () => {
+      displayProbeCalls += 1;
+      return 0;
+    },
+    probeRemoteDesktopActiveFn: async () => {
+      displayProbeCalls += 1;
+      return { active: false, reason: null };
+    },
+    sleepDisplaysFn: async () => {
+      sleepCalls += 1;
+      throw new Error("probe must not sleep displays");
+    },
+    wakeDisplaysFn: async () => {
+      wakeCalls += 1;
+      throw new Error("probe must not wake displays");
+    },
+    resolveMainAppPidFn: () => 99999
+  });
+
+  const sessions = new Map([
+    ["s-busy", { id: "s-busy", status: "running", title: "秘密重构", cwd: path.join(tmpDir, "secret-proj") }],
+    ["s-caller", { id: "s-caller", status: "running", title: "当前对话" }],
+    ["s-idle", { id: "s-idle", status: "idle", title: "空闲对话" }]
+  ]);
+  const fakeCtx = {
+    sessions,
+    on: () => () => {}
+  };
+
+  const ctrl1 = createHostOpsController(makeOpts(fakeCtx));
+  let ctrl2 = null;
+  try {
+    // 1. Initial probe: flat exact schema, non-sensitive, no side effects
+    const res1 = await ctrl1.handleSlashCommand({ rawInput: "probe" });
+    assert.equal(res1.kind, "success");
+    const p1 = JSON.parse(res1.text);
+    assert.deepEqual(Object.keys(p1).sort(), expectedKeys);
+    assert.equal(p1.dshHostOps, 1);
+    assert.equal(typeof p1.processBootId, "string");
+    assert.match(p1.processBootId, /^[0-9a-f]{24}$/);
+    assert.notEqual(p1.processBootId, ctrl1.bootId);
+    assert.equal(p1.currentVersion, "0.2.9");
+    assert.equal(p1.reloadSeq, 0);
+    assert.equal(p1.connectedUiClients, 0);
+    assert.equal(p1.restarting, false);
+    assert.equal(p1.activeSessionsCount, 2);
+    assert.equal(p1.pendingRestartActive, false);
+    assert.equal(p1.pendingRestartWaitedSec, 0);
+    assert.equal(p1.pendingRestartRemainingCount, 0);
+    assert.equal(p1.autoResumeEnabled, true);
+
+    assert.equal(Object.hasOwn(p1, "pid"), false);
+    assert.equal(Object.hasOwn(p1, "hostName"), false);
+    assert.equal(res1.text.includes(tmpDir), false);
+    assert.equal(res1.text.includes(ctrl1.bootId), false);
+    assert.equal(res1.text.includes("s-busy"), false);
+    assert.equal(res1.text.includes("s-caller"), false);
+    assert.equal(res1.text.includes("s-idle"), false);
+    assert.equal(res1.text.includes("秘密重构"), false);
+    assert.equal(res1.text.includes("secret-proj"), false);
+
+    assert.equal(fetchCalls, 0);
+    assert.equal(displayProbeCalls, 0);
+    assert.equal(spawnCalls, 0);
+    assert.equal(sleepCalls, 0);
+    assert.equal(wakeCalls, 0);
+
+    // 2. sessionId excludes caller from activeSessionsCount
+    const resEx = await ctrl1.handleSlashCommand({ rawInput: "  PROBE  ", sessionId: "s-caller" });
+    assert.equal(resEx.kind, "success");
+    assert.equal(JSON.parse(resEx.text).activeSessionsCount, 1);
+
+    // 3. reloadSeq and connectedUiClients reflect live SSE client and reload
+    const fakeRes = { writeHead() {}, write() {}, end() {} };
+    ctrl1.handleReloadStream({ method: "GET", headers: {}, on() {} }, fakeRes);
+    ctrl1.triggerUiReload("probe-test");
+    const pReload = JSON.parse((await ctrl1.handleSlashCommand({ rawInput: "probe" })).text);
+    assert.equal(pReload.connectedUiClients, 1);
+    assert.equal(pReload.reloadSeq, 1);
+
+    // 4. Queued drain restart, waitedSec, remainingCount, and cancellation
+    const queued = ctrl1.triggerRestart({ waitForIdle: true, excludeSessionId: "s-caller" });
+    assert.equal(queued.queued, true);
+    now += 12_000;
+    const pQueued = JSON.parse((await ctrl1.handleSlashCommand({ rawInput: "probe" })).text);
+    assert.equal(pQueued.activeSessionsCount, 2);
+    assert.equal(pQueued.pendingRestartActive, true);
+    assert.equal(pQueued.pendingRestartWaitedSec, 12);
+    assert.equal(pQueued.pendingRestartRemainingCount, 1);
+
+    ctrl1.cancelPendingRestart();
+    const pCancelled = JSON.parse((await ctrl1.handleSlashCommand({ rawInput: "probe" })).text);
+    assert.equal(pCancelled.pendingRestartActive, false);
+    assert.equal(pCancelled.pendingRestartWaitedSec, 0);
+    assert.equal(pCancelled.pendingRestartRemainingCount, 0);
+
+    // 5. autoResumeEnabled reflects toggle
+    ctrl1.setAutoResumeEnabled(false);
+    const pAutoOff = JSON.parse((await ctrl1.handleSlashCommand({ rawInput: "probe" })).text);
+    assert.equal(pAutoOff.autoResumeEnabled, false);
+
+    // 6. restarting reflects cooldown window after fake forced restart
+    assert.equal(spawnCalls, 0);
+    const forced = ctrl1.triggerRestart({ force: true });
+    assert.equal(forced.scheduled, true);
+    assert.equal(spawnCalls, 1);
+    const pRestarting = JSON.parse((await ctrl1.handleSlashCommand({ rawInput: "probe" })).text);
+    assert.equal(pRestarting.restarting, true);
+    now += 16_000;
+    const pCooled = JSON.parse((await ctrl1.handleSlashCommand({ rawInput: "probe" })).text);
+    assert.equal(pCooled.restarting, false);
+
+    // 7. Second controller in the same Node process keeps identical processBootId while bootId differs
+    ctrl2 = createHostOpsController(makeOpts({ sessions: new Map(), on: () => () => {} }));
+    const p2 = JSON.parse((await ctrl2.handleSlashCommand({ rawInput: "probe" })).text);
+    assert.equal(p2.processBootId, p1.processBootId);
+    assert.notEqual(ctrl2.bootId, ctrl1.bootId);
+    assert.equal(p2.reloadSeq, 0);
+    assert.equal(p2.connectedUiClients, 0);
+    assert.equal(p2.restarting, false);
+    assert.equal(p2.activeSessionsCount, 0);
+    assert.equal(p2.autoResumeEnabled, false);
+
+    assert.equal(fetchCalls, 0);
+    assert.equal(displayProbeCalls, 0);
+    assert.equal(sleepCalls, 0);
+    assert.equal(wakeCalls, 0);
+  } finally {
+    ctrl2?.dispose();
+    ctrl1.dispose();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("dsh-host probe handles missing app metadata and keeps status markdown intact", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-host-probe-empty-"));
+  const missingApp = path.join(tmpDir, "Missing.app");
+  const displaySleepConfigPath = path.join(tmpDir, "display-sleep.json");
+  fs.writeFileSync(displaySleepConfigPath, JSON.stringify({ enabled: false }), "utf8");
+  let fetchCalls = 0;
+
+  const ctrl = createHostOpsController({
+    ctx: { sessions: new Map(), on: () => () => {} },
+    appPath: missingApp,
+    cacheDir: path.join(tmpDir, "cache"),
+    resumeQueuePath: null,
+    autoResumeConfigPath: path.join(tmpDir, "auto-resume.json"),
+    displaySleepConfigPath,
+    displaySleepPollMs: 0,
+    resumeBootDelayMs: -1,
+    includeWebGeminiQueue: false,
+    spawnImpl: () => ({ unref() {} }),
+    fetchImpl: async () => {
+      fetchCalls += 1;
+      return { ok: false, status: 503, text: async () => "" };
+    },
+    probeDisplayStateFn: async () => ({ ok: false, count: 0, anyAwake: false, screenLocked: false, displays: [] }),
+    probeHidIdleSecFn: async () => null,
+    probeRemoteDesktopActiveFn: async () => ({ active: false, reason: null }),
+    sleepDisplaysFn: async () => ({ ok: false, message: "disabled" }),
+    wakeDisplaysFn: async () => ({ ok: false, message: "disabled" }),
+    resolveMainAppPidFn: () => null
+  });
+
+  try {
+    const probeRes = await ctrl.handleSlashCommand({ rawInput: "probe" });
+    assert.equal(probeRes.kind, "success");
+    const parsed = JSON.parse(probeRes.text);
+    assert.equal(parsed.dshHostOps, 1);
+    assert.equal(parsed.currentVersion, null);
+    assert.equal(fetchCalls, 0);
+
+    const statusRes = await ctrl.handleSlashCommand({ rawInput: "status" });
+    assert.equal(statusRes.kind, "success");
+    assert.match(statusRes.text, /电脑端 DSH 状态/);
+    assert.match(statusRes.text, /当前版本/);
+    assert.match(statusRes.text, /官方最新/);
+    assert.ok(fetchCalls >= 1);
+  } finally {
+    ctrl.dispose();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

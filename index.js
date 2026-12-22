@@ -811,7 +811,7 @@ export function apply(ctx, entryConfig = {}) {
     safeRegister({
       name: "dsh-host",
       description: "电脑端屏幕控制（息屏/亮屏/锁屏/45分钟自动兜底）、查更新、0打断刷界面与安全重启",
-      input: { hint: "[status | sleep | wake | lock | auto-sleep on|off|45 | reload | restart wait]" },
+      input: { hint: "[status | probe | sleep | wake | lock | auto-sleep on|off|45 | reload | restart wait]" },
       handler: (invocation) => hostOps.handleSlashCommand(invocation)
     });
 

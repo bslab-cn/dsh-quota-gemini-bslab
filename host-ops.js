@@ -154,11 +154,7 @@ export function readInstalledAppInfo(appPath = DEFAULT_APP_PATH) {
       const trimmed = String(out ?? "").trim();
       if (trimmed) currentVersion = trimmed;
     } catch {
-      try {
-        const xml = fs.readFileSync(infoPlistPath, "utf8");
-        const m = xml.match(/<key>CFBundleShortVersionString<\/key>\s*<string>([^<]+)<\/string>/);
-        if (m) currentVersion = m[1].trim();
-      } catch {}
+      currentVersion = readCurrentVersionNoSubprocess(appPath);
     }
   }
 
@@ -855,6 +851,27 @@ function sendJson(res, status, payload) {
   res.end(body);
 }
 
+// A controller is recreated during plugin reloads, the desktop process is not.
+const PROCESS_BOOT_ID_KEY = Symbol.for("dsh-go-effort.host-ops.processBootId");
+function getProcessBootId() {
+  if (!process[PROCESS_BOOT_ID_KEY]) {
+    Object.defineProperty(process, PROCESS_BOOT_ID_KEY, { value: crypto.randomBytes(12).toString("hex") });
+  }
+  return process[PROCESS_BOOT_ID_KEY];
+}
+
+function readCurrentVersionNoSubprocess(appPath = DEFAULT_APP_PATH) {
+  if (!appPath || typeof appPath !== "string") return null;
+  const infoPlistPath = path.join(appPath, "Contents", "Info.plist");
+  try {
+    const xml = fs.readFileSync(infoPlistPath, "utf8");
+    const m = xml.match(/<key>CFBundleShortVersionString<\/key>\s*<string>([^<]+)<\/string>/);
+    return m ? m[1].trim() : null;
+  } catch {
+    return null;
+  }
+}
+
 export function createHostOpsController({
   ctx = null,
   writeLog = () => {},
@@ -884,6 +901,7 @@ export function createHostOpsController({
   resolveMainAppPidFn = resolveMainAppPid
 } = {}) {
   const bootId = crypto.randomBytes(6).toString("hex");
+  const processBootId = getProcessBootId();
   const startedAtMs = nowFn();
   const reloadClients = new Map();
   const lanTransfer = createLanTransferServer();
@@ -1943,6 +1961,29 @@ export function createHostOpsController({
       const targetPath = rawOriginal.replace(/^\S+\s*/, "").trim();
       const ticket = await lanTransfer.issueTicket(targetPath);
       return { kind: ticket.ok ? "success" : "error", text: JSON.stringify(ticket) };
+    }
+
+    if (sub === "probe") {
+      const now = nowFn();
+      const activeSessions = countActiveSessions(ctx, sessionId, { includeWebGeminiQueue });
+      const pendingSnapshot = getPendingRestartSnapshot(now);
+      const currentVersion = readCurrentVersionNoSubprocess(appPath);
+      return {
+        kind: "success",
+        text: JSON.stringify({
+          dshHostOps: 1,
+          processBootId,
+          currentVersion,
+          reloadSeq,
+          connectedUiClients: reloadClients.size,
+          restarting: lastRestartTriggeredAt > 0 && now - lastRestartTriggeredAt < RESTART_COOLDOWN_MS,
+          activeSessionsCount: activeSessions.count,
+          pendingRestartActive: pendingSnapshot.active,
+          pendingRestartWaitedSec: pendingSnapshot.waitedSec,
+          pendingRestartRemainingCount: pendingSnapshot.remainingActiveCount,
+          autoResumeEnabled: Boolean(autoResumeCfg.enabled)
+        })
+      };
     }
 
     if (sub === "reload" || sub === "refresh") {
