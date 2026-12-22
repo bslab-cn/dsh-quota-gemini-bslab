@@ -1280,9 +1280,9 @@ window.__ModuleLoader__.load({
         const usedFraction = Math.max(0, 1 - remainingFraction);
         const surplus = remainingFraction - timeRemainingFraction;
         let status = "on_track";
-        if (elapsedFraction >= 0.04 && surplus <= -0.15) {
+        if (elapsedFraction >= 0.04 && surplus <= -0.05) {
           status = "burning_fast";
-        } else if (surplus >= 0.15) {
+        } else if (surplus >= 0.05) {
           status = "surplus";
         }
         const fullWindowStart = remainingFraction >= 0.999 && elapsedFraction < 0.04;
@@ -1292,24 +1292,20 @@ window.__ModuleLoader__.load({
         const surplusPct = Math.round(Math.abs(surplus) * 100);
         const raceLabel =
           pct <= 5
-            ? "🏁 撞线待重置"
+            ? "待重置"
             : status === "surplus"
-              ? `🐇 悠着呢 +${surplusPct}%`
+              ? `充裕 +${surplusPct}%`
               : status === "burning_fast"
-                ? `🐇 飙太快 -${surplusPct}%`
-                : "🐢🐇 齐头并进";
+                ? `偏快 -${surplusPct}%`
+                : "齐头并进";
         let etaHint = "";
         if (pct <= 0) {
           etaHint = "已耗尽";
-        } else if (elapsedFraction >= 0.04) {
-          if (usedFraction <= 0.005) {
-            etaHint = "稳用到重置";
-          } else {
-            const elapsedMs = Math.max(60_000, windowMs - diffMs);
-            const projectedRemainMs = (remainingFraction / usedFraction) * elapsedMs;
-            etaHint = projectedRemainMs >= diffMs * 0.98
-              ? "稳用到重置"
-              : `预计撑 ${formatClientCompactEta(projectedRemainMs)}`;
+        } else if (elapsedFraction >= 0.04 && usedFraction > 0.005) {
+          const elapsedMs = Math.max(60_000, windowMs - diffMs);
+          const projectedRemainMs = (remainingFraction / usedFraction) * elapsedMs;
+          if (projectedRemainMs < diffMs * 0.98) {
+            etaHint = `预计撑 ${formatClientCompactEta(projectedRemainMs)}`;
           }
         }
         return {
@@ -1622,7 +1618,7 @@ window.__ModuleLoader__.load({
           h(
             "div",
             { className: "dge-quota-legend" },
-            h("span", null, "🐇余量 · 🐢时间基准（🐇在右充裕）"),
+            h("span", null, "外环 5h · 内环周"),
             h("span", null, "绿>50% · 黄21-50% · 红≤20%"),
           ),
           isLow &&

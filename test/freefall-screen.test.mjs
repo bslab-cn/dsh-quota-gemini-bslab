@@ -19,7 +19,18 @@ test("normalizeFreefallMode 统一映射并兼容旧枚举", () => {
   assert.equal(FREEFALL_SCREEN_API_PATH, "/api/dsh-go-effort/freefall-screen");
 });
 
-test("freefall-screen worker 实测 status / frame / 非法动作容错", async () => {
+test("未安装 Freefall 时返回清晰的环境错误", async () => {
+  const ctrl = createFreefallScreenController({ freefallDir: import.meta.filename });
+  try {
+    await assert.rejects(ctrl.callWorker({ action: "status" }), /Freefall Python venv not found/);
+  } finally {
+    ctrl.dispose();
+  }
+});
+
+test("freefall-screen worker 实测 status / frame / 非法动作容错", {
+  skip: process.platform !== "darwin" && "需要 macOS ScreenCaptureKit 和本地 Freefall",
+}, async () => {
   const ctrl = createFreefallScreenController();
   try {
     const st = await ctrl.callWorker({ action: "status" });

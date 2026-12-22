@@ -28,5 +28,10 @@ jobs:
       - name: Run unit tests
         run: npm test
 
-      - name: Dry-run npm pack
-        run: npm pack --dry-run
+      - name: Load the plugin from the npm tarball
+        run: |
+          archive=$(npm pack --silent --ignore-scripts)
+          unpacked=$(mktemp -d)
+          tar -xzf "$archive" -C "$unpacked"
+          cd "$unpacked/package"
+          node --input-type=module -e 'await import("./index.js")'

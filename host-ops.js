@@ -154,11 +154,7 @@ export function readInstalledAppInfo(appPath = DEFAULT_APP_PATH) {
       const trimmed = String(out ?? "").trim();
       if (trimmed) currentVersion = trimmed;
     } catch {
-      try {
-        const xml = fs.readFileSync(infoPlistPath, "utf8");
-        const m = xml.match(/<key>CFBundleShortVersionString<\/key>\s*<string>([^<]+)<\/string>/);
-        if (m) currentVersion = m[1].trim();
-      } catch {}
+      currentVersion = readCurrentVersionNoSubprocess(appPath);
     }
   }
 
@@ -724,7 +720,10 @@ export function resolveMainAppPid({ appPath = DEFAULT_APP_PATH, appName = "DeepS
   if (process.platform !== "darwin") return null;
   const exactBin = `${String(appPath ?? DEFAULT_APP_PATH).replace(/\/+$/, "")}/Contents/MacOS/${String(appName ?? "DeepSeek Harness").trim()}`;
   try {
-    const out = execFileSync("/bin/ps", ["-eo", "pid=,args="], { encoding: "utf8", timeout: 2500 });
+    // With a C locale macOS ps escapes non-ASCII bytes in application paths.
+    const out = execFileSync("/bin/ps", ["-eo", "pid=,args="], {
+      encoding: "utf8", timeout: 2500, env: { ...process.env, LC_ALL: "en_US.UTF-8" }
+    });
     const candidates = [];
     for (const line of out.split(/\r?\n/)) {
       const m = line.match(/^\s*(\d+)\s+(.+?)\s*$/);
@@ -741,6 +740,18 @@ export function resolveMainAppPid({ appPath = DEFAULT_APP_PATH, appName = "DeepS
   } catch {
     return null;
   }
+}
+
+// macOS open passes its environment on to the application, including on -n.
+// The DSH plugin runs inside an Electron Node child. Its runtime mode and IPC
+// channel belong to that child only, never to a new desktop application.
+function desktopRestartEnvironment() {
+  const env = { ...process.env };
+  for (const key of [
+    "ELECTRON_RUN_AS_NODE", "ELECTRON_NO_ASAR", "NODE_CHANNEL_FD",
+    "NODE_CHANNEL_SERIALIZATION_MODE", "NODE_UNIQUE_ID", "DSH_CLIENT_VERSION"
+  ]) delete env[key];
+  return env;
 }
 
 /**
@@ -776,7 +787,8 @@ export function buildDetachedRestartScript({
   const appleScriptName = escapeAppleScriptString(rawAppName);
   return [
     `EXACT_BIN=${qExactBin}`,
-    `find_main_pids() { ps -eo pid=,args= | awk -v bin="$EXACT_BIN" '{ pid=$1; sub(/^[[:space:]]*[0-9]+[[:space:]]+/, ""); if ($0 == bin) print pid }'; }`,
+    `[ -x /usr/bin/open ] && [ -f "$EXACT_BIN" ] && [ -x "$EXACT_BIN" ] || exit 1`,
+    `find_main_pids() { LC_ALL=en_US.UTF-8 /bin/ps -eo pid=,args= | /usr/bin/awk -v bin="$EXACT_BIN" '{ pid=$1; sub(/^[[:space:]]*[0-9]+[[:space:]]+/, ""); if ($0 == bin) print pid }'; }`,
     `sleep ${safeDelay}`,
     safeMainPid
       ? `TARGET_PIDS="${safeMainPid}"`
@@ -799,10 +811,15 @@ export function buildDetachedRestartScript({
     `  fi`,
     `done`,
     `sleep ${safeRelaunchPause}`,
-    `/usr/bin/open -a ${qPath} >/dev/null 2>&1 || true`,
+    `/usr/bin/open -g -a ${qPath} >/dev/null 2>&1 || /usr/bin/logger -t dsh-host "Desktop launch request failed"`,
     `sleep ${safeVerifyDelay}`,
     `if [ -z "$(find_main_pids)" ]; then`,
-    `  /usr/bin/open -n -a ${qPath} >/dev/null 2>&1 || true`,
+    `  /usr/bin/open -g -n -a ${qPath} >/dev/null 2>&1 || /usr/bin/logger -t dsh-host "Desktop retry request failed"`,
+    `  sleep ${safeVerifyDelay}`,
+    `  if [ -z "$(find_main_pids)" ]; then`,
+    `    /usr/bin/logger -t dsh-host "Desktop main process missing after two launch attempts"`,
+    `    exit 1`,
+    `  fi`,
     `fi`
   ].join("\n");
 }
@@ -855,6 +872,27 @@ function sendJson(res, status, payload) {
   res.end(body);
 }
 
+// A controller is recreated during plugin reloads, the desktop process is not.
+const PROCESS_BOOT_ID_KEY = Symbol.for("dsh-go-effort.host-ops.processBootId");
+function getProcessBootId() {
+  if (!process[PROCESS_BOOT_ID_KEY]) {
+    Object.defineProperty(process, PROCESS_BOOT_ID_KEY, { value: crypto.randomBytes(12).toString("hex") });
+  }
+  return process[PROCESS_BOOT_ID_KEY];
+}
+
+function readCurrentVersionNoSubprocess(appPath = DEFAULT_APP_PATH) {
+  if (!appPath || typeof appPath !== "string") return null;
+  const infoPlistPath = path.join(appPath, "Contents", "Info.plist");
+  try {
+    const xml = fs.readFileSync(infoPlistPath, "utf8");
+    const m = xml.match(/<key>CFBundleShortVersionString<\/key>\s*<string>([^<]+)<\/string>/);
+    return m ? m[1].trim() : null;
+  } catch {
+    return null;
+  }
+}
+
 export function createHostOpsController({
   ctx = null,
   writeLog = () => {},
@@ -884,6 +922,7 @@ export function createHostOpsController({
   resolveMainAppPidFn = resolveMainAppPid
 } = {}) {
   const bootId = crypto.randomBytes(6).toString("hex");
+  const processBootId = getProcessBootId();
   const startedAtMs = nowFn();
   const reloadClients = new Map();
   const lanTransfer = createLanTransferServer();
@@ -1022,7 +1061,7 @@ export function createHostOpsController({
       const child = spawnImpl("/bin/sh", ["-c", script], {
         detached: true,
         stdio: "ignore",
-        env: { ...process.env }
+        env: desktopRestartEnvironment()
       });
       child?.unref?.();
     }
@@ -1939,10 +1978,37 @@ export function createHostOpsController({
     const sub = parts[0] || "status";
     const sessionId = invocation?.sessionId ?? invocation?.session?.id ?? null;
 
+    // Maintenance from a phone can run alongside an existing turn in the calling session.
+    // Keep the usual interactive slash-command behavior unless the client opts into counting it.
+    const excludeSessionId = parts.includes("--all-sessions") ? null : sessionId;
+
     if (sub === "lan-ticket" || sub === "lan-file") {
       const targetPath = rawOriginal.replace(/^\S+\s*/, "").trim();
       const ticket = await lanTransfer.issueTicket(targetPath);
       return { kind: ticket.ok ? "success" : "error", text: JSON.stringify(ticket) };
+    }
+
+    if (sub === "probe") {
+      const now = nowFn();
+      const activeSessions = countActiveSessions(ctx, excludeSessionId, { includeWebGeminiQueue });
+      const pendingSnapshot = getPendingRestartSnapshot(now);
+      const currentVersion = readCurrentVersionNoSubprocess(appPath);
+      return {
+        kind: "success",
+        text: JSON.stringify({
+          dshHostOps: 1,
+          processBootId,
+          currentVersion,
+          reloadSeq,
+          connectedUiClients: reloadClients.size,
+          restarting: lastRestartTriggeredAt > 0 && now - lastRestartTriggeredAt < RESTART_COOLDOWN_MS,
+          activeSessionsCount: activeSessions.count,
+          pendingRestartActive: pendingSnapshot.active,
+          pendingRestartWaitedSec: pendingSnapshot.waitedSec,
+          pendingRestartRemainingCount: pendingSnapshot.remainingActiveCount,
+          autoResumeEnabled: Boolean(autoResumeCfg.enabled)
+        })
+      };
     }
 
     if (sub === "reload" || sub === "refresh") {
@@ -2025,12 +2091,12 @@ export function createHostOpsController({
         force,
         waitForIdle,
         autoResume: !noResume,
-        excludeSessionId: sessionId
+        excludeSessionId
       });
       return { kind: res.ok ? "success" : "error", text: res.message };
     }
 
-    const st = await getStatus({ checkUpdate: true, excludeSessionId: sessionId });
+    const st = await getStatus({ checkUpdate: true, excludeSessionId });
     const lines = [
       `**电脑端 DSH 状态（${st.hostName}）**`,
       `- 当前版本：\`${st.currentVersion || "未知"}\`（通道：${st.channel}）`,

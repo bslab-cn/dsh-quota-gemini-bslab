@@ -1,8 +1,8 @@
-# BSLab · DSH Quota & Free Gemini Hub (`dsh-quota-gemini-bslab` v0.12.0)
+# BSLab · DSH Quota & Free Gemini Hub (`dsh-quota-gemini-bslab` v0.13.0)
 
 > **简体中文** | [English](./README.en.md) | 官网：[bslab.cn](https://bslab.cn)
 >
-> **v0.12.0 更新亮点**：新增**额度窗口时间基准线与消耗节奏提示**；新增 `/dsh-host lan-ticket` **同 Wi-Fi 局域网按需直连文件传输**（独立空闲端口＋短效随机 Token＋敏感路径拦截）；全面适配 **Gemini Helium** 档位与最新菜单；移除易误判的「智能思考（smart）」，回归清爽可控的**纯手动思考强度直选与 `/effort`**；修复关闭直选后 Codex/Claude 额度展示与 `/compact` 桥接。
+> **v0.13.0** 支持 [Muscle Go 1.2.14](https://github.com/bslab-cn/dsh-muscle-go-bslab/releases/tag/v1.2.14) 查询维护状态、等待全部会话空闲并核实电脑端是否已重新启动。修复 macOS 下 DSH 退出后可能无法重开的故障，补齐 npm 安装包缺少的局域网传输模块。
 >
 > *原包名 `dsh-go-effort` 全新升级更名为 `dsh-quota-gemini-bslab`（BSLab 系列插件）；内部路由与 DSH Go 手机端 100% 向下兼容。*
 >
@@ -55,6 +55,8 @@
 ### 4. 电脑端 DSH 远程维护（`/dsh-host`）
 配合 DSH Go 手机端维护页或任意对话窗口发送斜杠命令即可远程管护电脑端 DSH：
 - `/dsh-host status`：查看电脑端运行状态、活跃任务数与官方新版本更新；
+- `/dsh-host probe` 只读查询当前进程、运行中会话和排队状态。刷新窗口或重载插件不会被误认成重启电脑端 DSH。
+- `/dsh-host restart wait --all-sessions` 等所有会话空闲后重启，包括发起操作的会话。首次远程操作前，请在能直接操作电脑时确认能重新连接。
 - `/dsh-host reload`：零打断软刷新电脑端前端界面；
 - `/dsh-host restart wait`：**不打断排队重启**——若电脑端有在途任务则拦截硬杀，静待全部任务自然收尾并稳定空闲后再自动重启；
 - `/dsh-host cancel`：取消已排队的自动重启；

@@ -4353,32 +4353,37 @@ test("额度时间基准黑线（computeQuotaPacing 与 client.js 竖线渲染�
   const { computeQuotaPacing, FIVE_HOUR_WINDOW_MS, WEEKLY_WINDOW_MS } = await import("./src/effort/quota.js");
   const now = Date.parse("2026-12-21T10:00:00.000Z");
 
-  // 1. 7天窗剩一半时间（3.5天 -> 50%），余量 80% -> 节奏充裕（+30%），乌龟在 50%，稳用到重置
+  // 1. 7天窗剩一半时间（3.5天 -> 50%），余量 80% -> 充裕（+30%），乌龟在 50%
   const surplus = computeQuotaPacing(80, new Date(now + WEEKLY_WINDOW_MS * 0.5).toISOString(), WEEKLY_WINDOW_MS, now);
   assert.equal(surplus.status, "surplus");
   assert.equal(surplus.showTimeMarker, true);
   assert.equal(surplus.markerLeftPct, 50);
   assert.equal(surplus.rabbitLeftPct, 80);
   assert.equal(surplus.surplusPct, 30);
-  assert.match(surplus.raceLabel, /🐇 悠着呢 \+30%/);
-  assert.equal(surplus.etaHint, "稳用到重置");
+  assert.equal(surplus.raceLabel, "充裕 +30%");
+  assert.equal(surplus.etaHint, "");
 
-  // 2. 7天窗剩 71.4% 时间（5天），余量仅 25% -> 消耗较快（-46%），乌龟在 71%，给出预计撑多久
+  // 2. 7天窗剩 71.4% 时间（5天），余量仅 25% -> 偏快（-46%），乌龟在 71%，给出预计撑多久
   const fast = computeQuotaPacing(25, new Date(now + 5 * 24 * 3_600_000).toISOString(), WEEKLY_WINDOW_MS, now);
   assert.equal(fast.status, "burning_fast");
   assert.equal(fast.showTimeMarker, true);
   assert.equal(fast.markerLeftPct, 71);
   assert.equal(fast.rabbitLeftPct, 25);
   assert.equal(fast.surplusPct, 46);
-  assert.match(fast.raceLabel, /🐇 飙太快 -46%/);
+  assert.equal(fast.raceLabel, "偏快 -46%");
   assert.match(fast.etaHint, /^预计撑 /);
 
-  // 3. 5小时窗剩 60% 时间（3小时），余量 62% -> 消耗均衡，乌龟在 60%
+  // 3. 5小时窗剩 60% 时间（3小时），余量 62% -> 差值 < 5%，齐头并进
   const onTrack = computeQuotaPacing(62, new Date(now + FIVE_HOUR_WINDOW_MS * 0.6).toISOString(), FIVE_HOUR_WINDOW_MS, now);
   assert.equal(onTrack.status, "on_track");
   assert.equal(onTrack.showTimeMarker, true);
   assert.equal(onTrack.markerLeftPct, 60);
-  assert.equal(onTrack.raceLabel, "🐢🐇 齐头并进");
+  assert.equal(onTrack.raceLabel, "齐头并进");
+
+  // 3b. 7天窗剩 77% 时间，余量 85% -> 差值 +8% >= 5%，乌龟明显在前，判充裕而非齐头并进
+  const ahead = computeQuotaPacing(85, new Date(now + WEEKLY_WINDOW_MS * 0.77).toISOString(), WEEKLY_WINDOW_MS, now);
+  assert.equal(ahead.status, "surplus");
+  assert.equal(ahead.raceLabel, "充裕 +8%");
 
   // 4. 刚重置满血（100% 且已过时间 < 4%）不画多余竖线
   const fresh = computeQuotaPacing(100, new Date(now + WEEKLY_WINDOW_MS * 0.99).toISOString(), WEEKLY_WINDOW_MS, now);
