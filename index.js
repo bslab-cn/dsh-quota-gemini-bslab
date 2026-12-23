@@ -385,6 +385,31 @@ export function apply(ctx, entryConfig = {}) {
     writeLog("plugin disabled by config");
     return;
   }
+  const lifecycleKey = Symbol.for("dsh.go.effort.runtime-owner");
+  const lifecycleRoot = ctx?.root && typeof ctx.root === "object" ? ctx.root : ctx;
+  const lifecycleOwners = globalThis[lifecycleKey] instanceof WeakMap ? globalThis[lifecycleKey] : (globalThis[lifecycleKey] = new WeakMap());
+  const lifecycleState = lifecycleOwners.get(lifecycleRoot) || { active: null, candidates: [] };
+  const previousLease = lifecycleState.active;
+  const lifecycleLease = { stop: null, retired: false, routeDisposers: [], recreate: () => apply(ctx, entryConfig) };
+  lifecycleLease.suspend = () => { try { lifecycleLease.stop?.(); } catch {} };
+  lifecycleLease.dispose = () => {
+    if (lifecycleLease.retired) return;
+    lifecycleLease.retired = true;
+    lifecycleLease.suspend();
+    lifecycleState.candidates = lifecycleState.candidates.filter((item) => item !== lifecycleLease);
+    if (lifecycleState.active === lifecycleLease) {
+      lifecycleState.active = null;
+      const next = [...lifecycleState.candidates].reverse().find((item) => !item.retired);
+      if (next) { try { next.recreate(); } catch {} }
+    }
+    if (!lifecycleState.active && lifecycleState.candidates.length === 0) lifecycleOwners.delete(lifecycleRoot);
+  };
+  if (lifecycleRoot && typeof lifecycleRoot === "object") {
+    lifecycleState.candidates.push(lifecycleLease);
+    lifecycleState.active = lifecycleLease;
+    lifecycleOwners.set(lifecycleRoot, lifecycleState);
+  }
+  previousLease?.suspend?.();
 
   const llm = ctx.llm;
   const llmAdapterLoaded = isLlmAdapterLoaded();
@@ -884,6 +909,8 @@ export function apply(ctx, entryConfig = {}) {
       }
       if (!globalThis.__DSH_GO_EFFORT_HOST_OPS_ROUTE__) {
         globalThis.__DSH_GO_EFFORT_HOST_OPS_ROUTE__ = true;
+        const routeOwner = lifecycleLease;
+        globalThis.__DSH_GO_EFFORT_HOST_OPS_OWNER__ = routeOwner;
         const disposeHostOps = webServer.register({
           kind: "exact",
           path: HOST_OPS_API_PATH,
@@ -898,7 +925,9 @@ export function apply(ctx, entryConfig = {}) {
           paths: [HOST_OPS_API_PATH, HOST_RELOAD_STREAM_PATH],
           port: webServer.port ?? null
         });
-        sub.effect?.(() => () => {
+        const cleanupHostRoutes = () => {
+          if (globalThis.__DSH_GO_EFFORT_HOST_OPS_OWNER__ !== routeOwner) return;
+          delete globalThis.__DSH_GO_EFFORT_HOST_OPS_OWNER__;
           globalThis.__DSH_GO_EFFORT_HOST_OPS_ROUTE__ = false;
           try {
             if (typeof disposeHostOps === "function") disposeHostOps();
@@ -909,10 +938,14 @@ export function apply(ctx, entryConfig = {}) {
             else disposeHostReloadStream?.dispose?.();
           } catch {}
           hostOps.dispose();
-        });
+        };
+        lifecycleLease.routeDisposers.push(cleanupHostRoutes);
+        sub.effect?.(() => cleanupHostRoutes);
       }
       if (!globalThis.__DSH_GO_EFFORT_FREEFALL_SCREEN_ROUTE__) {
         globalThis.__DSH_GO_EFFORT_FREEFALL_SCREEN_ROUTE__ = true;
+        const routeOwner = lifecycleLease;
+        globalThis.__DSH_GO_EFFORT_FREEFALL_SCREEN_OWNER__ = routeOwner;
         const freefallScreen = globalThis.__DSH_GO_EFFORT_FREEFALL_SCREEN_CTRL__
           || (globalThis.__DSH_GO_EFFORT_FREEFALL_SCREEN_CTRL__ = createFreefallScreenController({ writeLog }));
         const disposeFreefallScreen = webServer.register({
@@ -924,7 +957,9 @@ export function apply(ctx, entryConfig = {}) {
           path: FREEFALL_SCREEN_API_PATH,
           port: webServer.port ?? null
         });
-        sub.effect?.(() => () => {
+        const cleanupFreefallRoute = () => {
+          if (globalThis.__DSH_GO_EFFORT_FREEFALL_SCREEN_OWNER__ !== routeOwner) return;
+          delete globalThis.__DSH_GO_EFFORT_FREEFALL_SCREEN_OWNER__;
           globalThis.__DSH_GO_EFFORT_FREEFALL_SCREEN_ROUTE__ = false;
           try {
             if (typeof disposeFreefallScreen === "function") disposeFreefallScreen();
@@ -934,10 +969,14 @@ export function apply(ctx, entryConfig = {}) {
           if (globalThis.__DSH_GO_EFFORT_FREEFALL_SCREEN_CTRL__ === freefallScreen) {
             globalThis.__DSH_GO_EFFORT_FREEFALL_SCREEN_CTRL__ = null;
           }
-        });
+        };
+        lifecycleLease.routeDisposers.push(cleanupFreefallRoute);
+        sub.effect?.(() => cleanupFreefallRoute);
       }
       if (!globalThis.__DSH_GO_EFFORT_QUOTA_ROUTE__) {
         globalThis.__DSH_GO_EFFORT_QUOTA_ROUTE__ = true;
+        const routeOwner = lifecycleLease;
+        globalThis.__DSH_GO_EFFORT_QUOTA_OWNER__ = routeOwner;
         const disposeQuotaRoute = webServer.register({
           kind: "exact",
           path: QUOTA_API_PATH,
@@ -949,19 +988,25 @@ export function apply(ctx, entryConfig = {}) {
           )
         });
         writeLog("quota HTTP route mounted with DSH connection admission gate", { path: QUOTA_API_PATH, port: webServer.port ?? null });
-        sub.effect?.(() => () => {
+        const cleanupQuotaRoute = () => {
+          if (globalThis.__DSH_GO_EFFORT_QUOTA_OWNER__ !== routeOwner) return;
+          delete globalThis.__DSH_GO_EFFORT_QUOTA_OWNER__;
           globalThis.__DSH_GO_EFFORT_QUOTA_ROUTE__ = false;
           try {
             if (typeof disposeQuotaRoute === "function") disposeQuotaRoute();
             else disposeQuotaRoute?.dispose?.();
           } catch {}
-        });
+        };
+        lifecycleLease.routeDisposers.push(cleanupQuotaRoute);
+        sub.effect?.(() => cleanupQuotaRoute);
       }
       if (globalThis.__DSH_GO_EFFORT_OUTSOURCE_ROUTE__) {
         writeLog("outsource route: already mounted");
         return;
       }
       globalThis.__DSH_GO_EFFORT_OUTSOURCE_ROUTE__ = true;
+      const routeOwner = lifecycleLease;
+      globalThis.__DSH_GO_EFFORT_OUTSOURCE_OWNER__ = routeOwner;
       const disposeOutsourceRoute = webServer.register({
         kind: "exact",
         path: OUTSOURCE_API_PATH,
@@ -980,17 +1025,26 @@ export function apply(ctx, entryConfig = {}) {
         )
       });
       writeLog("outsource HTTP route mounted with DSH connection admission gate", { path: OUTSOURCE_API_PATH, port: webServer.port ?? null });
-      sub.effect?.(() => () => {
+      const cleanupOutsourceRoute = () => {
+        if (globalThis.__DSH_GO_EFFORT_OUTSOURCE_OWNER__ !== routeOwner) return;
+        delete globalThis.__DSH_GO_EFFORT_OUTSOURCE_OWNER__;
         globalThis.__DSH_GO_EFFORT_OUTSOURCE_ROUTE__ = false;
         try {
           if (typeof disposeOutsourceRoute === "function") disposeOutsourceRoute();
           else disposeOutsourceRoute?.dispose?.();
         } catch {}
-      });
+      };
+      lifecycleLease.routeDisposers.push(cleanupOutsourceRoute);
+      sub.effect?.(() => cleanupOutsourceRoute);
     });
   }
 
-  ctx.effect?.(() => () => {
+  let runtimeDisposed = false;
+  const disposeRuntime = () => {
+    if (runtimeDisposed) return;
+    runtimeDisposed = true;
+    for (const cleanup of lifecycleLease.routeDisposers.splice(0)) { try { cleanup(); } catch {} }
+    try { nativeBridge.dispose(); } catch {}
     try { hostOps.dispose(); } catch {}
     try { offManualEffortStream?.(); } catch {}
     try { offOutsourceLlmStream?.(); } catch {}
@@ -1014,7 +1068,9 @@ export function apply(ctx, entryConfig = {}) {
     try {
       restoreListProviders?.();
     } catch {}
-  });
+  };
+  lifecycleLease.stop = disposeRuntime;
+  ctx.effect?.(() => lifecycleLease.dispose);
 }
 
 export default { name, inject, apply };

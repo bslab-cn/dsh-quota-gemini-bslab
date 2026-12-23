@@ -248,6 +248,29 @@ test("/md 编号映射按会话与授权根隔离且 toc/翻页使用原列表",
   fs.rmSync(tmp, { recursive: true, force: true });
 });
 
+test("同 root 新旧宿主交接只保留一组命令且卸载活动版恢复前版", () => {
+  const root = {}; const cleanups = []; const commands = new Map();
+  let routes = 0; const routeCleanups = [];
+  const ctx = { root, llm: { listModels: () => [], registerAdapter: () => () => {} }, commands: { register(def) { commands.set(def.name, def); return () => commands.delete(def.name); } }, inject(_deps, fn) { fn({ webServer: { register() { routes++; return () => { routes--; }; } }, connection: { admit: () => true }, effect(cb) { routeCleanups.push(cb()); } }); }, effect(fn) { cleanups.push(fn()); } };
+  apply(ctx, { enabled: true, registerDirectProvider: false, showQuotaInGroupName: false });
+  const oldCount = commands.size;
+  assert.equal(routes, 5);
+  apply(ctx, { enabled: true, registerDirectProvider: false, showQuotaInGroupName: false });
+  assert.equal(commands.size, oldCount);
+  assert.equal(routes, 5);
+  cleanups[1]?.();
+  assert.equal(commands.size, oldCount, "卸载新版后旧版应重新接手注册");
+  assert.equal(routes, 5, "卸载新版后四条宿主路由及屏幕路由由旧版接手");
+  cleanups[0]?.();
+  assert.equal(commands.size, oldCount, "非活动旧卸载不得卸掉当前接手方");
+  const otherRoot = {}; const otherCommands = new Map(); const otherCleanups = [];
+  const otherCtx = { ...ctx, root: otherRoot, commands: { register(def) { otherCommands.set(def.name, def); return () => otherCommands.delete(def.name); } }, effect(fn) { otherCleanups.push(fn()); } };
+  apply(otherCtx, { enabled: true, registerDirectProvider: false, showQuotaInGroupName: false });
+  assert.equal(otherCommands.size, oldCount, "不同 root 应各自拥有独立宿主注册");
+  otherCleanups[0]?.();
+  cleanups.at(-1)?.();
+});
+
 test("reads 5h and weekly quota summary from pool.json and formats markdown", () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-go-quota-"));
   const poolPath = path.join(tmpDir, "pool.json");

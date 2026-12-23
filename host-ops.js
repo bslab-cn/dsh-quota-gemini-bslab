@@ -458,7 +458,7 @@ export function saveRestartResumeCheckpoint(filePath, payload) {
   }
 }
 
-export function consumeRestartResumeCheckpoint(filePath, { currentBootId = "", now = Date.now() } = {}) {
+export function consumeRestartResumeCheckpoint(filePath, { currentBootId = "", now = Date.now(), preserve = false } = {}) {
   try {
     if (!filePath || !fs.existsSync(filePath)) return null;
     const raw = JSON.parse(fs.readFileSync(filePath, "utf8"));
@@ -467,9 +467,7 @@ export function consumeRestartResumeCheckpoint(filePath, { currentBootId = "", n
     // the previous-process handoff. Leave it intact for the next restart.
     if (currentBootId && raw.prevBootId && raw.prevBootId === currentBootId) return null;
     // 消费即删，确保至多执行一次，彻底杜绝重复循环续跑
-    try {
-      fs.unlinkSync(filePath);
-    } catch {}
+    if (!preserve) { try { fs.unlinkSync(filePath); } catch {} }
     if (typeof raw.expiresAt === "number" && now > raw.expiresAt) return null;
     const sessions = Array.isArray(raw.sessions)
       ? raw.sessions.filter((s) => s && typeof s.sessionId === "string" && s.sessionId && !s.sessionId.startsWith("unknown"))
@@ -1349,10 +1347,14 @@ export function createHostOpsController({
   if (resumeQueuePath && resumeBootDelayMs >= 0) {
     const claimed = consumeRestartResumeCheckpoint(resumeQueuePath, {
       currentBootId: bootId,
-      now: nowFn()
+      now: nowFn(),
+      preserve: true
     });
     if (claimed) {
       pendingBootResumePayload = claimed;
+      // Claim into memory but keep a durable copy until delivery is confirmed;
+      // a crash during the default six-second startup window must not lose it.
+      saveRestartResumeCheckpoint(resumeQueuePath, { ...claimed, prevBootId: bootId });
       writeLog("host-ops: claimed previous boot resume checkpoint", {
         prevBootId: claimed.prevBootId || null,
         source: claimed.source || "unknown",
@@ -1409,8 +1411,8 @@ export function createHostOpsController({
     const skipped = [];
     const retryable = [];
     const unknownDelivery = [];
-    for (let itemIndex = 0; itemIndex < payload.sessions.length; itemIndex += 1) {
-      const item = payload.sessions[itemIndex];
+    const workItems = [...payload.sessions];
+    for (const item of workItems) {
       if (disposed) break;
       if (item.deliveryState === "unknown") {
         unknownDelivery.push(item);
@@ -1436,11 +1438,13 @@ export function createHostOpsController({
         }
         if (isBusyStatusString(agent.status) || agent.isRunning || agent.running) {
           skipped.push({ sessionId: item.sessionId, reason: "already_running" });
+          pendingBootResumePayload.sessions = pendingBootResumePayload.sessions.filter((pending) => pending.sessionId !== item.sessionId);
           continue;
         }
         const nextTurn = agent.inbox?.nextTurn;
         if (Array.isArray(nextTurn) && nextTurn.some((m) => m?.source?.kind === HOST_OPS_RESUME_SOURCE_KIND)) {
           skipped.push({ sessionId: item.sessionId, reason: "already_queued" });
+          pendingBootResumePayload.sessions = pendingBootResumePayload.sessions.filter((pending) => pending.sessionId !== item.sessionId);
           continue;
         }
         const text = buildAutoResumePrompt(item);
@@ -1450,7 +1454,7 @@ export function createHostOpsController({
         // be automatically replayed on the next boot.
         const inFlightUnknown = { ...item, deliveryState: "unknown", deliveryError: "delivery_in_flight" };
         unknownDelivery.push(inFlightUnknown);
-        pendingBootResumePayload = { ...payload, sessions: [...retryable, ...unknownDelivery, ...payload.sessions.slice(itemIndex + 1)] };
+        pendingBootResumePayload.sessions = pendingBootResumePayload.sessions.map((pending) => pending.sessionId === item.sessionId ? inFlightUnknown : pending);
         persistLiveActiveSessions();
         await Promise.resolve(agent.followup(msg));
         if (disposed) continue;
@@ -1467,6 +1471,8 @@ export function createHostOpsController({
       }
     }
 
+    if (disposed) return lastResumeReport;
+
     const prevResumed =
       lastResumeReport && lastResumeReport.prevBootId === (payload.prevBootId || null)
         ? lastResumeReport.resumed || []
@@ -1480,12 +1486,10 @@ export function createHostOpsController({
       skipped
     };
 
-    pendingBootResumePayload = { ...payload, sessions: [...retryable, ...unknownDelivery] };
     persistLiveActiveSessions();
     if (retryable.length > 0 && Array.isArray(resumeRetryDelaysMs) && bootResumeAttempt < resumeRetryDelaysMs.length && !disposed) {
       const delayMs = Math.max(500, Number(resumeRetryDelaysMs[bootResumeAttempt]) || 6_000);
       bootResumeAttempt += 1;
-      pendingBootResumePayload = { ...payload, sessions: [...retryable, ...unknownDelivery] };
       writeLog("host-ops: scheduling auto-resume retry for not-yet-ready sessions", {
         attempt: bootResumeAttempt,
         delayMs,
@@ -1497,7 +1501,7 @@ export function createHostOpsController({
         void runPendingAutoResume();
       }, delayMs);
       resumeBootTimer.unref?.();
-    } else if (retryable.length === 0 && unknownDelivery.length === 0) pendingBootResumePayload = null;
+    } else if (pendingBootResumePayload?.sessions.length === 0) pendingBootResumePayload = null;
 
     writeLog("host-ops: post-restart auto-resume finished", lastResumeReport);
     return lastResumeReport;

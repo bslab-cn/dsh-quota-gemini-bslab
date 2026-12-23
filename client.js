@@ -2054,6 +2054,27 @@ div:has(> [data-dge-hidden-command]) {
     }
 
     function apply(ctx) {
+      const leaseKey = Symbol.for("dsh.go.effort.client-owner");
+      const root = typeof window !== "undefined" ? window : (typeof document !== "undefined" ? document : (ctx?.root && typeof ctx.root === "object" ? ctx.root : ctx));
+      const owners = globalThis[leaseKey] instanceof WeakMap ? globalThis[leaseKey] : (globalThis[leaseKey] = new WeakMap());
+      const state = owners.get(root) || { active: null, candidates: [] };
+      const previous = state.active;
+      const lease = { stop: null, retired: false, recreate: () => apply(ctx) };
+      lease.suspend = () => { try { lease.stop?.(); } catch {} };
+      lease.dispose = () => {
+        if (lease.retired) return;
+        lease.retired = true;
+        lease.suspend();
+        state.candidates = state.candidates.filter((item) => item !== lease);
+        if (state.active === lease) {
+          state.active = null;
+          const next = [...state.candidates].reverse().find((item) => !item.retired);
+          if (next) { try { next.recreate(); } catch {} }
+        }
+        if (!state.active && state.candidates.length === 0) owners.delete(root);
+      };
+      if (root && typeof root === "object") { state.candidates.push(lease); state.active = lease; owners.set(root, state); }
+      previous?.suspend?.();
       const install = () => {
         ensureStyle();
         const comps = createOutsourceComponents();
@@ -2277,9 +2298,13 @@ div:has(> [data-dge-hidden-command]) {
       };
 
       if (ctx && typeof ctx.effect === "function") {
-        ctx.effect(install);
+        ctx.effect(() => {
+          const cleanup = install();
+          lease.stop = cleanup || (() => {});
+          return lease.dispose;
+        });
       } else {
-        install();
+        lease.stop = install() || (() => {});
       }
     }
 

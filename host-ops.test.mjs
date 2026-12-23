@@ -631,7 +631,7 @@ test("live session tracker persists checkpoints for any restart (Cmd+Q/crash) an
 
   try {
     // Checkpoint was claimed immediately at boot so new boot won't clobber it
-    assert.equal(fs.existsSync(queuePath), false);
+    assert.equal(fs.existsSync(queuePath), true, "claimed checkpoint remains durable before delivery");
 
     // First run resumes sess-work and schedules retry for sess-approve
     const r1 = await boot2.runPendingAutoResume();
@@ -757,6 +757,37 @@ test("一次恢复完整处理 A、B、C 且每项只投递一次", async () => 
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
+test("恢复 A 投递等待期间 C 完成后不会从旧快照复活 C", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-resume-terminal-race-"));
+  const queuePath = path.join(dir, "resume.json"); fs.writeFileSync(queuePath, JSON.stringify({ prevBootId: "old", sessions: ["A", "B", "C"].map((sessionId) => ({ sessionId })) }));
+  let emit; let releaseA; let startedA; const started = new Promise((r) => { startedA = r; }); const calls = [];
+  const ctl = createHostOpsController({ ctx: { on(_e, fn) { emit = fn; return () => {}; }, sessionController: { resolveAgent: async (id) => ({ agent: { status: "idle", followup() { calls.push(id); return id === "A" ? new Promise((r) => { releaseA = r; startedA(); }) : undefined; } } }) } }, resumeQueuePath: queuePath, autoResumeConfigPath: path.join(dir, "auto.json"), resumeBootDelayMs: 100_000, displaySleepPollMs: 0 });
+  const running = ctl.runPendingAutoResume(); await started;
+  emit({ id: "C" }, { type: "turn/end" });
+  releaseA(); await running;
+  assert.deepEqual(calls, ["A", "B"]);
+  ctl.dispose(); fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("控制器在默认启动等待期退出时仍保留已领取断点", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-resume-startup-window-"));
+  const queuePath = path.join(dir, "resume.json"); fs.writeFileSync(queuePath, JSON.stringify({ prevBootId: "old", sessions: [{ sessionId: "A" }] }));
+  const ctl = createHostOpsController({ ctx: {}, resumeQueuePath: queuePath, autoResumeConfigPath: path.join(dir, "auto.json"), resumeBootDelayMs: 6000, displaySleepPollMs: 0 });
+  ctl.dispose();
+  assert.equal(JSON.parse(fs.readFileSync(queuePath, "utf8")).sessions[0].sessionId, "A");
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("恢复等待期内任务完成会删除本代断点且不在下一启动复活", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-resume-completed-delay-"));
+  const queuePath = path.join(dir, "resume.json"); fs.writeFileSync(queuePath, JSON.stringify({ prevBootId: "old", sessions: [{ sessionId: "A" }] }));
+  let emit;
+  const ctl = createHostOpsController({ ctx: { on(_e, fn) { emit = fn; return () => {}; } }, resumeQueuePath: queuePath, autoResumeConfigPath: path.join(dir, "auto.json"), resumeBootDelayMs: 6000, displaySleepPollMs: 0 });
+  emit({ id: "A" }, { type: "turn/end" });
+  assert.equal(fs.existsSync(queuePath), false);
+  ctl.dispose(); fs.rmSync(dir, { recursive: true, force: true });
+});
+
 test("resolveAgent 等待期间任务结束后不再续跑", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-resume-finished-"));
   const queuePath = path.join(dir, "resume.json");
@@ -843,7 +874,7 @@ test("graceful DSH restart (disposed turn/end & agent/error) preserves checkpoin
     resumeBootDelayMs: 6000,
     displaySleepPollMs: 0
   });
-  assert.equal(fs.existsSync(queuePath), false, "boot2 claimed checkpoint into memory");
+  assert.equal(fs.existsSync(queuePath), true, "boot2 keeps claimed checkpoint durable through startup delay");
   boot2.dispose();
   assert.equal(fs.existsSync(queuePath), true, "boot2 dispose before resume must write checkpoint back to disk");
 
