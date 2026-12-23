@@ -722,6 +722,57 @@ test("已成功续跑的旧项从混合断点移除并保留新任务", async ()
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
+test("投递在途卸载后留未知标记，下一启动不盲重放", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-resume-unknown-"));
+  const queuePath = path.join(dir, "resume.json");
+  const cfgPath = path.join(dir, "auto.json");
+  fs.writeFileSync(queuePath, JSON.stringify({ prevBootId: "old", sessions: [{ sessionId: "A" }] }));
+  let started; let release; let sends = 0;
+  const startedP = new Promise((r) => { started = r; });
+  const first = createHostOpsController({ ctx: { sessionController: { resolveAgent: async () => ({ agent: { status: "idle", followup() { sends++; started(); return new Promise((r) => { release = r; }); } } }) } }, resumeQueuePath: queuePath, autoResumeConfigPath: cfgPath, resumeBootDelayMs: 100_000, displaySleepPollMs: 0 });
+  const run = first.runPendingAutoResume();
+  await startedP;
+  first.dispose();
+  assert.equal(JSON.parse(fs.readFileSync(queuePath, "utf8")).sessions[0].deliveryState, "unknown");
+  release();
+  await run;
+  const second = createHostOpsController({ ctx: { sessionController: { resolveAgent: async () => ({ agent: { status: "idle", followup() { sends++; } } }) } }, resumeQueuePath: queuePath, autoResumeConfigPath: cfgPath, resumeBootDelayMs: 100_000, displaySleepPollMs: 0 });
+  await second.runPendingAutoResume();
+  assert.equal(sends, 1);
+  second.dispose();
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("一次恢复完整处理 A、B、C 且每项只投递一次", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-resume-three-"));
+  const queuePath = path.join(dir, "resume.json");
+  fs.writeFileSync(queuePath, JSON.stringify({ prevBootId: "old", sessions: ["A", "B", "C"].map((sessionId) => ({ sessionId })) }));
+  const calls = [];
+  const ctl = createHostOpsController({ ctx: { sessionController: { resolveAgent: async (sessionId) => ({ agent: { status: "idle", followup() { calls.push(sessionId); } } }) } }, resumeQueuePath: queuePath, autoResumeConfigPath: path.join(dir, "auto.json"), resumeBootDelayMs: 100_000, displaySleepPollMs: 0 });
+  const result = await ctl.runPendingAutoResume();
+  assert.equal(result.resumedCount, 3);
+  assert.deepEqual(calls.sort(), ["A", "B", "C"]);
+  assert.equal(fs.existsSync(queuePath), false);
+  ctl.dispose();
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("resolveAgent 等待期间任务结束后不再续跑", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-resume-finished-"));
+  const queuePath = path.join(dir, "resume.json");
+  const cfgPath = path.join(dir, "auto.json");
+  fs.writeFileSync(queuePath, JSON.stringify({ prevBootId: "old", sessions: [{ sessionId: "A" }] }));
+  let emit; let resolveAgent; let sent = 0;
+  const ctl = createHostOpsController({ ctx: { on(_e, fn) { emit = fn; return () => {}; }, sessionController: { resolveAgent: () => new Promise((r) => { resolveAgent = r; }) } }, resumeQueuePath: queuePath, autoResumeConfigPath: cfgPath, resumeBootDelayMs: 100_000, displaySleepPollMs: 0 });
+  const run = ctl.runPendingAutoResume();
+  emit({ id: "A" }, { type: "turn/end" });
+  resolveAgent({ agent: { status: "idle", followup() { sent++; } } });
+  await run;
+  assert.equal(sent, 0);
+  ctl.dispose();
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
 test("graceful DSH restart (disposed turn/end & agent/error) preserves checkpoint while user cancel clears it", async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-graceful-resume-"));
   const queuePath = path.join(tmpDir, "resume.json");

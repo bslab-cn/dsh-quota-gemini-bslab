@@ -1213,13 +1213,17 @@ export function createHostOpsController({
     }
     const now = nowFn();
     const merged = new Map(pending.map((item) => [item.sessionId, item]));
-    for (const item of liveActiveSessions.values()) merged.set(item.sessionId, item);
+    for (const item of liveActiveSessions.values()) {
+      const previous = merged.get(item.sessionId);
+      merged.set(item.sessionId, previous?.deliveryState === "unknown" ? { ...item, ...previous } : item);
+    }
     const sessions = Array.from(merged.values()).map((item) => ({
       sessionId: item.sessionId,
       title: item.title || "",
       cwd: item.cwd || "",
       waitingApproval: Boolean(item.waitingApproval || item.pendingApprovalIds?.length),
-      ...(item.pendingApprovalIds?.length ? { pendingApprovalIds: item.pendingApprovalIds } : {})
+      ...(item.pendingApprovalIds?.length ? { pendingApprovalIds: item.pendingApprovalIds } : {}),
+      ...(item.deliveryState === "unknown" ? { deliveryState: "unknown" } : {})
     }));
     saveRestartResumeCheckpoint(resumeQueuePath, {
       version: 2,
@@ -1399,12 +1403,14 @@ export function createHostOpsController({
       writeLog("host-ops: post-restart auto-resume skipped because disabled", lastResumeReport);
       return lastResumeReport;
     }
+    pendingBootResumePayload = payload;
 
     const resumed = [];
     const skipped = [];
     const retryable = [];
     const unknownDelivery = [];
-    for (const item of payload.sessions) {
+    for (let itemIndex = 0; itemIndex < payload.sessions.length; itemIndex += 1) {
+      const item = payload.sessions[itemIndex];
       if (disposed) break;
       if (item.deliveryState === "unknown") {
         unknownDelivery.push(item);
@@ -1414,6 +1420,10 @@ export function createHostOpsController({
       try {
         const resolved = await resolveSessionAgent(ctx, item.sessionId);
         if (disposed) break;
+        if (pendingBootResumePayload && !pendingBootResumePayload.sessions.some((pending) => pending.sessionId === item.sessionId)) {
+          skipped.push({ sessionId: item.sessionId, reason: "completed_while_resolving" });
+          continue;
+        }
         const agent = resolved?.agent ?? null;
         if (!agent || typeof agent.followup !== "function") {
           skipped.push({
@@ -1435,14 +1445,25 @@ export function createHostOpsController({
         }
         const text = buildAutoResumePrompt(item);
         const msg = buildResumeUserMessage(text, "host restart auto-resume");
+        // Mark before crossing the host boundary: a crash/dispose while the
+        // promise is unresolved has an unknown delivery outcome and must not
+        // be automatically replayed on the next boot.
+        const inFlightUnknown = { ...item, deliveryState: "unknown", deliveryError: "delivery_in_flight" };
+        unknownDelivery.push(inFlightUnknown);
+        pendingBootResumePayload = { ...payload, sessions: [...retryable, ...unknownDelivery, ...payload.sessions.slice(itemIndex + 1)] };
+        persistLiveActiveSessions();
         await Promise.resolve(agent.followup(msg));
         if (disposed) continue;
+        unknownDelivery.splice(unknownDelivery.indexOf(inFlightUnknown), 1);
+        pendingBootResumePayload.sessions = pendingBootResumePayload.sessions.filter((pending) => pending.sessionId !== item.sessionId);
         resumed.push({ sessionId: item.sessionId, title: item.title || "" });
       } catch (err) {
         // A thrown delivery may have been accepted by the host. Preserve it
         // for inspection on disk, but never blindly replay an unknown result.
         skipped.push({ sessionId: item.sessionId, reason: String(err?.message || err) });
-        unknownDelivery.push({ ...item, deliveryState: "unknown", deliveryError: String(err?.message || err) });
+        const unknownItem = unknownDelivery.find((pending) => pending.sessionId === item.sessionId);
+        if (unknownItem) unknownItem.deliveryError = String(err?.message || err);
+        else unknownDelivery.push({ ...item, deliveryState: "unknown", deliveryError: String(err?.message || err) });
       }
     }
 
