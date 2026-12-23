@@ -228,6 +228,26 @@ test("/md lists, reads, and extracts toc from markdown files safely", () => {
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
 
+test("/md 编号映射按会话与授权根隔离且 toc/翻页使用原列表", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-md-session-"));
+  const rootA = path.join(tmp, "a"); const rootB = path.join(tmp, "b");
+  fs.mkdirSync(rootA); fs.mkdirSync(rootB);
+  fs.writeFileSync(path.join(rootA, "alpha.md"), "# Alpha\n\nalpha-body");
+  fs.writeFileSync(path.join(rootA, "beta.md"), "# Beta\n\nbeta-body");
+  fs.writeFileSync(path.join(rootB, "other.md"), "# Other\n\nother-body");
+  const state = {};
+  state.mdSessionKey = "A";
+  handleMdCommand("", [rootA], state);
+  fs.writeFileSync(path.join(rootA, "new.md"), "# New\n\nnew-body");
+  assert.match(handleMdCommand("toc 1", [rootA], state).text, /Alpha|Beta/);
+  assert.match(handleMdCommand("1 p2", [rootA], state).text, /alpha-body|beta-body/);
+  state.mdSessionKey = "B";
+  assert.match(handleMdCommand("1", [rootA], state).text, /new-body/);
+  state.mdSessionKey = "A";
+  assert.match(handleMdCommand("1", [rootB], state).text, /other-body/);
+  fs.rmSync(tmp, { recursive: true, force: true });
+});
+
 test("reads 5h and weekly quota summary from pool.json and formats markdown", () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-go-quota-"));
   const poolPath = path.join(tmpDir, "pool.json");

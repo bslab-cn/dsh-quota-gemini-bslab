@@ -657,6 +657,8 @@ export function apply(ctx, entryConfig = {}) {
       handler: (invocation) => {
         const cwd = invocation?.cwd || invocation?.workspaceRoot || "";
         const roots = [cwd, ...cfg.mdRoots].filter(Boolean);
+        const sessionId = invocation?.sessionId ?? invocation?.session?.id ?? invocation?.agent?.sessionId ?? "default";
+        runtimeState.mdSessionKey = String(sessionId);
         return handleMdCommand(invocation?.rawInput ?? "", roots, runtimeState);
       }
     });
