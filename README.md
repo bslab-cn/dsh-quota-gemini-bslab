@@ -1,10 +1,15 @@
-# BSLab · DSH Quota & Free Gemini Hub (`dsh-quota-gemini-bslab` v0.13.0)
+# BSLab · DSH Quota & Free Gemini Hub (`dsh-quota-gemini-bslab` v0.13.1)
 
 > **简体中文** | [English](./README.en.md) | 官网：[bslab.cn](https://bslab.cn)
 >
-> **v0.13.0** 支持 [Muscle Go 1.2.14](https://github.com/bslab-cn/dsh-muscle-go-bslab/releases/tag/v1.2.14) 查询维护状态、等待全部会话空闲并核实电脑端是否已重新启动。修复 macOS 下 DSH 退出后可能无法重开的故障，补齐 npm 安装包缺少的局域网传输模块。
+> **v0.13.1** 补齐 npm 安装包所需的 `lan-transfer.js` 局域网传输模块，桌面端自动隐藏手机端机器指令回调卡片并支持静默查额度；完整包含 v0.13.0 的 [Muscle Go 1.2.14](https://github.com/bslab-cn/dsh-muscle-go-bslab/releases/tag/v1.2.14) 维护状态核验与 macOS 重启修复。
 >
 > *原包名 `dsh-go-effort` 全新升级更名为 `dsh-quota-gemini-bslab`（BSLab 系列插件）；内部路由与 DSH Go 手机端 100% 向下兼容。*
+
+> [!NOTE]
+> **配套依赖说明**：
+> - **额度监控、思考档位切换、`/md` 长文阅读与 `/dsh-host` 远程维护**：**开箱即用，无需额外软件**。
+> - **免费 Gemini「网页池」外包通道（`/web`）**：优先复用本机官方 **Gemini.app**；如需使用网页端自动接力，请先配套安装并启动 **[BrowserOS neo](https://browseros.com)** 并登录 `gemini.google.com`。
 >
 > **面向 Antigravity、Claude Code、Codex 与 Free Gemini 的 DeepSeek Harness (DSH) & DSH Go 双端额度与算力中枢** — 内外双环 5 小时/周池余量监控与精确重置倒计时、手动思考强度直选与覆盖、免费谷歌 Gemini 桌面端/网页端 60 万字符零消耗直通引擎（4 层抗改版防线）、电脑端远程维护（`/dsh-host`）与长文阅读。
 >
