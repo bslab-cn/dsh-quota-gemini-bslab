@@ -859,13 +859,23 @@ export function registerGoEffortDshGoNative(
     }
   };
 
-  let mounted = false;
+  let mountedService = null;
+
+  const unmountService = () => {
+    while (cleanupHandles.length > 0) {
+      const off = cleanupHandles.pop();
+      try { if (typeof off === "function") off(); } catch {}
+    }
+    mountedService = null;
+  };
 
   ctx.inject(["dshGo"], (sub) => {
-    if (disposed || mounted) return;
+    if (disposed) return;
     const dshGo = sub?.get?.("dshGo") ?? sub?.dshGo;
     if (!dshGo || typeof dshGo.panel !== "function") return;
-    mounted = true;
+    if (mountedService === dshGo) return;
+    if (mountedService) unmountService();
+    mountedService = dshGo;
 
     const track = (handle) => {
       if (typeof handle === "function") cleanupHandles.push(handle);

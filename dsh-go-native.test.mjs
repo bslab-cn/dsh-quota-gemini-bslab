@@ -71,6 +71,14 @@ test("dsh-go-effort package.json declares valid dshGo v1 manifest", () => {
   assert.equal(pkg.dshGo?.contributes?.panels?.length, 2);
 });
 
+test("0.13.2 npm 文件清单包含主入口静态依赖 lan-transfer.js", () => {
+  const pkg = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8"));
+  assert.equal(pkg.version, "0.13.2");
+  assert.ok(pkg.files.includes("lan-transfer.js"));
+  assert.ok(pkg.files.includes("host-ops.js"));
+  assert.ok(pkg.files.includes("src/"));
+});
+
 test("dsh-go-effort stays silent on desktop host without dshGo bridge", () => {
   const host = createFakeBridgeCtx({ withDshGo: false });
   assert.doesNotThrow(() => apply(host.ctx, {}));
@@ -78,6 +86,27 @@ test("dsh-go-effort stays silent on desktop host without dshGo bridge", () => {
   assert.equal(host.strips.size, 0);
   assert.equal(host.handlers.size, 0);
   host.dispose();
+});
+
+test("DSH Go 服务替换时先卸载旧注册再挂载新服务", () => {
+  let injectCb; let cleanup;
+  const ctx = { inject(_deps, cb) { injectCb = cb; }, effect(fn) { cleanup = fn(); } };
+  const native = registerGoEffortDshGoNative(ctx, { runtimeState: {}, readQuotaSummary: () => null });
+  const makeService = () => {
+    const panels = new Map(); const strips = new Map(); const handlers = new Map();
+    return { panels, strips, handlers, panel(id, value) { panels.set(id, value); return () => panels.delete(id); }, strip(id, value) { strips.set(id, value); return () => strips.delete(id); }, on(id, value) { handlers.set(id, value); return () => handlers.delete(id); } };
+  };
+  const a = makeService(); const b = makeService();
+  injectCb({ dshGo: a });
+  assert.equal(a.panels.size, 2);
+  injectCb({ dshGo: b });
+  assert.equal(a.panels.size, 0);
+  assert.equal(b.panels.size, 2);
+  injectCb({ dshGo: b });
+  assert.equal(b.panels.size, 2);
+  cleanup();
+  assert.equal(b.panels.size, 0);
+  native.dispose();
 });
 
 test("dsh-go-effort registers native strip, effort cycle, quota panel, and host-ops panel", async () => {
