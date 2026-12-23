@@ -11,7 +11,8 @@ import {
   extractVersionFromFilename,
   buildDetachedRestartScript,
   createHostOpsController,
-  isShutdownInterruptEvent
+  isShutdownInterruptEvent,
+  consumeRestartResumeCheckpoint
 } from "./host-ops.js";
 
 test("compareVersions handles rc and stable versions accurately", () => {
@@ -653,6 +654,72 @@ test("live session tracker persists checkpoints for any restart (Cmd+Q/crash) an
     boot2.dispose();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("续跑断点合并新任务、按审批 callId 保留且并发/卸载不重复投递", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-resume-merge-"));
+  const queuePath = path.join(dir, "resume.json");
+  const cfgPath = path.join(dir, "auto.json");
+  let emitOld;
+  const old = createHostOpsController({ ctx: { on(_e, fn) { emitOld = fn; return () => {}; } }, resumeQueuePath: queuePath, autoResumeConfigPath: cfgPath, resumeBootDelayMs: -1, displaySleepPollMs: 0 });
+  emitOld({ id: "old", cwd: dir }, { type: "turn/start" });
+  old.dispose();
+
+  let emit;
+  let calls = 0;
+  let releaseResolve;
+  let resolveStarted;
+  const resolving = new Promise((r) => { resolveStarted = r; });
+  const next = createHostOpsController({
+    ctx: { on(_e, fn) { emit = fn; return () => {}; }, sessionController: { resolveAgent: () => { resolveStarted(); return new Promise((r) => { releaseResolve = r; }); } } },
+    resumeQueuePath: queuePath, autoResumeConfigPath: cfgPath, resumeBootDelayMs: 100_000, displaySleepPollMs: 0
+  });
+  emit({ id: "new", cwd: dir }, { type: "turn/start" });
+  emit({ id: "new" }, { type: "approval/asked", data: { callId: "A" } });
+  emit({ id: "new" }, { type: "tool/result", data: { callId: "B" } });
+  let stored = JSON.parse(fs.readFileSync(queuePath, "utf8"));
+  assert.deepEqual(stored.sessions.map((s) => s.sessionId).sort(), ["new", "old"]);
+  assert.equal(stored.sessions.find((s) => s.sessionId === "new").waitingApproval, true);
+  emit({ id: "new" }, { type: "tool/result", data: { callId: "A" } });
+  stored = JSON.parse(fs.readFileSync(queuePath, "utf8"));
+  assert.equal(stored.sessions.find((s) => s.sessionId === "new").waitingApproval, false);
+
+  const one = next.runPendingAutoResume();
+  await resolving;
+  const two = next.runPendingAutoResume();
+  next.dispose();
+  releaseResolve({ agent: { status: "idle", followup() { calls++; } } });
+  await Promise.all([one, two]);
+  assert.equal(calls, 0, "dispose during agent lookup prevents followup");
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("同一 boot 的实时断点不被恢复检查消费或删除", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-resume-own-boot-"));
+  const queuePath = path.join(dir, "resume.json");
+  fs.writeFileSync(queuePath, JSON.stringify({ prevBootId: "boot-current", sessions: [{ sessionId: "live" }] }));
+  assert.equal(consumeRestartResumeCheckpoint(queuePath, { currentBootId: "boot-current" }), null);
+  assert.equal(fs.existsSync(queuePath), true);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("已成功续跑的旧项从混合断点移除并保留新任务", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-resume-delivered-"));
+  const queuePath = path.join(dir, "resume.json");
+  const cfgPath = path.join(dir, "auto.json");
+  fs.writeFileSync(queuePath, JSON.stringify({ prevBootId: "old-boot", sessions: [{ sessionId: "A" }] }));
+  let emit; let delivered = 0;
+  const ctl = createHostOpsController({
+    ctx: { on(_e, fn) { emit = fn; return () => {}; }, sessionController: { resolveAgent: async () => ({ agent: { status: "idle", followup() { delivered++; } } }) } },
+    resumeQueuePath: queuePath, autoResumeConfigPath: cfgPath, resumeBootDelayMs: 100_000, displaySleepPollMs: 0
+  });
+  emit({ id: "B" }, { type: "turn/start" });
+  await ctl.runPendingAutoResume();
+  assert.equal(delivered, 1);
+  const stored = JSON.parse(fs.readFileSync(queuePath, "utf8"));
+  assert.deepEqual(stored.sessions.map((s) => s.sessionId), ["B"]);
+  ctl.dispose();
+  fs.rmSync(dir, { recursive: true, force: true });
 });
 
 test("graceful DSH restart (disposed turn/end & agent/error) preserves checkpoint while user cancel clears it", async () => {

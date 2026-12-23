@@ -462,12 +462,14 @@ export function consumeRestartResumeCheckpoint(filePath, { currentBootId = "", n
   try {
     if (!filePath || !fs.existsSync(filePath)) return null;
     const raw = JSON.parse(fs.readFileSync(filePath, "utf8"));
+    if (!raw || typeof raw !== "object") return null;
+    // A checkpoint written by this boot belongs to the live tracker, not to
+    // the previous-process handoff. Leave it intact for the next restart.
+    if (currentBootId && raw.prevBootId && raw.prevBootId === currentBootId) return null;
     // 消费即删，确保至多执行一次，彻底杜绝重复循环续跑
     try {
       fs.unlinkSync(filePath);
     } catch {}
-    if (!raw || typeof raw !== "object") return null;
-    if (currentBootId && raw.prevBootId && raw.prevBootId === currentBootId) return null;
     if (typeof raw.expiresAt === "number" && now > raw.expiresAt) return null;
     const sessions = Array.isArray(raw.sessions)
       ? raw.sessions.filter((s) => s && typeof s.sessionId === "string" && s.sessionId && !s.sessionId.startsWith("unknown"))
@@ -1197,7 +1199,8 @@ export function createHostOpsController({
 
   function persistLiveActiveSessions() {
     if (!resumeQueuePath || disposed) return;
-    if (!autoResumeCfg.enabled || liveActiveSessions.size === 0) {
+    const pending = pendingBootResumePayload?.sessions || [];
+    if (!autoResumeCfg.enabled || (liveActiveSessions.size === 0 && pending.length === 0)) {
       try {
         if (fs.existsSync(resumeQueuePath)) {
           const raw = JSON.parse(fs.readFileSync(resumeQueuePath, "utf8"));
@@ -1209,11 +1212,14 @@ export function createHostOpsController({
       return;
     }
     const now = nowFn();
-    const sessions = Array.from(liveActiveSessions.values()).map((item) => ({
+    const merged = new Map(pending.map((item) => [item.sessionId, item]));
+    for (const item of liveActiveSessions.values()) merged.set(item.sessionId, item);
+    const sessions = Array.from(merged.values()).map((item) => ({
       sessionId: item.sessionId,
       title: item.title || "",
       cwd: item.cwd || "",
-      waitingApproval: Boolean(item.waitingApproval)
+      waitingApproval: Boolean(item.waitingApproval || item.pendingApprovalIds?.length),
+      ...(item.pendingApprovalIds?.length ? { pendingApprovalIds: item.pendingApprovalIds } : {})
     }));
     saveRestartResumeCheckpoint(resumeQueuePath, {
       version: 2,
@@ -1249,7 +1255,8 @@ export function createHostOpsController({
         title: meta.title || existing?.title || "",
         cwd: meta.cwd || existing?.cwd || "",
         startedAt: existing?.startedAt || nowFn(),
-        waitingApproval: false
+        waitingApproval: Boolean(existing?.pendingApprovalIds?.length),
+        pendingApprovalIds: existing?.pendingApprovalIds || []
       };
       const changed =
         !existing ||
@@ -1271,7 +1278,8 @@ export function createHostOpsController({
         title: meta.title || existing?.title || "",
         cwd: meta.cwd || existing?.cwd || "",
         startedAt: existing?.startedAt || nowFn(),
-        waitingApproval: true
+        waitingApproval: true,
+        pendingApprovalIds: [...new Set([...(existing?.pendingApprovalIds || []), String(event.data?.callId ?? event.callId ?? event.data?.requestId ?? event.requestId ?? `unknown:${nowFn()}`)])]
       });
       persistLiveActiveSessions();
       return;
@@ -1280,7 +1288,9 @@ export function createHostOpsController({
     if (type === "tool/result") {
       const existing = liveActiveSessions.get(sessionId);
       if (existing && existing.waitingApproval) {
-        existing.waitingApproval = false;
+        const callId = event.data?.callId ?? event.callId ?? event.data?.requestId ?? event.requestId;
+        existing.pendingApprovalIds = (existing.pendingApprovalIds || []).filter((id) => callId ? id !== String(callId) : !id.startsWith("unknown:"));
+        existing.waitingApproval = existing.pendingApprovalIds.length > 0;
         persistLiveActiveSessions();
       }
       return;
@@ -1296,6 +1306,10 @@ export function createHostOpsController({
         return;
       }
       if (liveActiveSessions.delete(sessionId)) {
+        persistLiveActiveSessions();
+      }
+      if (pendingBootResumePayload?.sessions) {
+        pendingBootResumePayload.sessions = pendingBootResumePayload.sessions.filter((item) => item.sessionId !== sessionId);
         persistLiveActiveSessions();
       }
     }
@@ -1389,10 +1403,17 @@ export function createHostOpsController({
     const resumed = [];
     const skipped = [];
     const retryable = [];
+    const unknownDelivery = [];
     for (const item of payload.sessions) {
       if (disposed) break;
+      if (item.deliveryState === "unknown") {
+        unknownDelivery.push(item);
+        skipped.push({ sessionId: item.sessionId, reason: "delivery_result_unknown_manual_review" });
+        continue;
+      }
       try {
         const resolved = await resolveSessionAgent(ctx, item.sessionId);
+        if (disposed) break;
         const agent = resolved?.agent ?? null;
         if (!agent || typeof agent.followup !== "function") {
           skipped.push({
@@ -1421,6 +1442,7 @@ export function createHostOpsController({
         // A thrown delivery may have been accepted by the host. Preserve it
         // for inspection on disk, but never blindly replay an unknown result.
         skipped.push({ sessionId: item.sessionId, reason: String(err?.message || err) });
+        unknownDelivery.push({ ...item, deliveryState: "unknown", deliveryError: String(err?.message || err) });
       }
     }
 
@@ -1437,10 +1459,12 @@ export function createHostOpsController({
       skipped
     };
 
+    pendingBootResumePayload = { ...payload, sessions: [...retryable, ...unknownDelivery] };
+    persistLiveActiveSessions();
     if (retryable.length > 0 && Array.isArray(resumeRetryDelaysMs) && bootResumeAttempt < resumeRetryDelaysMs.length && !disposed) {
       const delayMs = Math.max(500, Number(resumeRetryDelaysMs[bootResumeAttempt]) || 6_000);
       bootResumeAttempt += 1;
-      pendingBootResumePayload = { ...payload, sessions: retryable };
+      pendingBootResumePayload = { ...payload, sessions: [...retryable, ...unknownDelivery] };
       writeLog("host-ops: scheduling auto-resume retry for not-yet-ready sessions", {
         attempt: bootResumeAttempt,
         delayMs,
@@ -1452,9 +1476,7 @@ export function createHostOpsController({
         void runPendingAutoResume();
       }, delayMs);
       resumeBootTimer.unref?.();
-    } else {
-      pendingBootResumePayload = null;
-    }
+    } else if (retryable.length === 0 && unknownDelivery.length === 0) pendingBootResumePayload = null;
 
     writeLog("host-ops: post-restart auto-resume finished", lastResumeReport);
     return lastResumeReport;
