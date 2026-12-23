@@ -350,7 +350,8 @@ function parseAgyPoolObject(raw, now = Date.now()) {
       { key: "openai", label: "OpenAI" }
     ];
     for (const f of familyOrder) {
-      const activeId = raw?.activeAccountIds?.[f.key];
+      const activeId = raw?.activeAccountIds?.[f.key] ?? raw?.lastActiveAccountId ?? raw?.primaryAccountId
+        ?? (accounts.length === 1 ? accounts[0].id : null);
       const acc = activeId ? accounts.find((a) => String(a.id) === String(activeId)) : null;
       // Quota data belongs to an account. Never borrow another family's or
       // another account's values when ownership is absent or stale.

@@ -937,6 +937,7 @@ export function createHostOpsController({
   let autoResumeCfg = loadAutoResumeConfig(autoResumeConfigPath);
   const liveActiveSessions = new Map(); // sessionId -> { sessionId, title, cwd, startedAt, waitingApproval }
   let pendingBootResumePayload = null;
+  let resumeRunInFlight = null;
   let bootResumeAttempt = 0;
   let offLiveSessionTracker = null;
   let shuttingDown = false;
@@ -1353,6 +1354,12 @@ export function createHostOpsController({
   }
 
   async function runPendingAutoResume() {
+    if (resumeRunInFlight) return resumeRunInFlight;
+    resumeRunInFlight = runPendingAutoResumeOnce();
+    try { return await resumeRunInFlight; } finally { resumeRunInFlight = null; }
+  }
+
+  async function runPendingAutoResumeOnce() {
     if (disposed || !resumeQueuePath) return null;
     let payload = pendingBootResumePayload;
     if (!payload) {
@@ -1408,8 +1415,11 @@ export function createHostOpsController({
         const text = buildAutoResumePrompt(item);
         const msg = buildResumeUserMessage(text, "host restart auto-resume");
         await Promise.resolve(agent.followup(msg));
+        if (disposed) continue;
         resumed.push({ sessionId: item.sessionId, title: item.title || "" });
       } catch (err) {
+        // A thrown delivery may have been accepted by the host. Preserve it
+        // for inspection on disk, but never blindly replay an unknown result.
         skipped.push({ sessionId: item.sessionId, reason: String(err?.message || err) });
       }
     }
