@@ -610,8 +610,17 @@ test("client.js registers dual composer slots cleanly in module loader sandbox",
     }
   });
   const names = registeredSlots.map((s) => s.name);
-  assert.deepEqual(names, ["conversation.input.right", "conversation.input.right", "conversation.input.model.options"]);
-  assert.deepEqual(registeredSlots.map((s) => s.id), ["dge-quota-ring-badge", "dge-web-gemini-pill", "dge-web-gemini-option"]);
+  assert.deepEqual(names, [
+    "conversation.input.right",
+    "conversation.input.right",
+    "conversation.input.model.options",
+    "conversation.chat.commandview",
+    "conversation.chat.commandview",
+    "conversation.chat.commandview",
+    "conversation.chat.commandview",
+  ]);
+  assert.deepEqual(registeredSlots.slice(0, 3).map((s) => s.id), ["dge-quota-ring-badge", "dge-web-gemini-pill", "dge-web-gemini-option"]);
+  assert.deepEqual(registeredSlots.slice(3).map((s) => s.key), ["dsh-host", "autopin", "freefall-screen", "quota"]);
 
   // Render component functions in sandbox to verify v0.9.0 quota dual ring + preset/continue/handover nodes construct cleanly
   const createEl = (type, props, ...children) => ({ type, props: props || {}, children });
@@ -4130,7 +4139,7 @@ test("第2轮：client.js 轮询单飞、并发乱序防覆盖、切后台静默
   appCleanup();
   assert.equal(intervals.size, 0, "卸载后所有 setInterval 必须清空无泄漏");
   assert.equal(docListeners.get("visibilitychange")?.size || 0, 0, "document visibilitychange 监听必须移除");
-  assert.equal(slotDisposeSpy.count, 3, "{ dispose } 对象形式插槽句柄也必须被清理");
+  assert.equal(slotDisposeSpy.count, 7, "{ dispose } 对象形式插槽句柄也必须被清理");
   assert.equal(esClosed, true);
   assert.equal(esRemoved, true);
 });
@@ -4447,6 +4456,46 @@ test("手动思考强度覆盖 hook（installManualEffortLlmStreamHook）与直�
   off();
   assert.equal(registered, null);
 });
+
+test("client.js shouldHideMachineCommand 精准过滤机器回调并保留人类命令", () => {
+  const src = fs.readFileSync(new URL("./client.js", import.meta.url), "utf8");
+  let loaded = null;
+  const fakeWindow = {
+    __ModuleLoader__: {
+      load(def) {
+        loaded = def.factory(() => ({}));
+      },
+    },
+  };
+  new Function("window", src)(fakeWindow);
+  assert.ok(loaded && typeof loaded.shouldHideMachineCommand === "function");
+  const fn = loaded.shouldHideMachineCommand;
+  const now = 1_800_000_000_000;
+
+  // 1. autopin 机器回调隐藏，人类查询保留
+  assert.equal(fn({ name: "autopin", args: " viewed session-abc", outcome: { kind: "success", text: '{"ok":true,"unpinned":true}' } }, now), true);
+  assert.equal(fn({ name: "autopin", args: " clear", outcome: { kind: "success", text: '{"ok":true}' } }, now), true);
+  assert.equal(fn({ name: "autopin", args: "", outcome: { kind: "success", text: '{"ok":true,"sessionId":"s1","unpinned":true}' } }, now), true);
+  assert.equal(fn({ name: "autopin", args: " status", outcome: { kind: "success", text: "当前自动置顶已开启" } }, now), false);
+
+  // 2. dsh-host lan-ticket / probe / JSON 错误隐藏，人类 status/sleep 保留
+  assert.equal(fn({ name: "dsh-host", args: " lan-ticket /tmp/a.jpg", outcome: { kind: "success", text: '{"ok":true,"urls":["http://192.168.0.1/file"]}' } }, now), true);
+  assert.equal(fn({ name: "dsh-host", args: " lan-ticket /tmp/dir", outcome: { kind: "error", text: '{"ok":false,"error":"目标不是普通文件"}' } }, now), true);
+  assert.equal(fn({ name: "dsh-host", args: " probe", outcome: { kind: "success", text: '{"ok":true}' } }, now), true);
+  assert.equal(fn({ name: "dsh-host", args: " status", outcome: { kind: "success", text: "屏幕状态：亮屏" } }, now), false);
+
+  // 3. freefall-screen 永远隐藏
+  assert.equal(fn({ name: "freefall-screen", args: '{"action":"status"}', outcome: { kind: "success", text: '{"ok":true}' } }, now), true);
+
+  // 4. quota --silent 或历史旧记录隐藏，刚手动敲的保留
+  assert.equal(fn({ name: "quota", args: " --silent", time: now - 1000, outcome: { kind: "success", text: "### 在线 AI 全池实时额度" } }, now), true);
+  assert.equal(fn({ name: "quota", args: "", time: now - 120_000, outcome: { kind: "success", text: "### 在线 AI 全池实时额度" } }, now), true);
+  assert.equal(fn({ name: "quota", args: "", time: now - 5_000, outcome: { kind: "success", text: "### 在线 AI 全池实时额度" } }, now), false);
+
+  // 5. 其他无关命令绝不误伤
+  assert.equal(fn({ name: "compact", args: "", outcome: { kind: "success", text: "已压缩" } }, now), false);
+});
+
 
 
 

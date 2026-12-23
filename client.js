@@ -571,6 +571,59 @@ window.__ModuleLoader__.load({
   line-height: 1.45;
   color: #ff453a;
 }
+div:has(> [data-dge-hidden-command]) {
+  display: none !important;
+}
+.dge-cmd-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--dsw-alias-border-l1, rgba(127, 127, 127, 0.16));
+  background: var(--dsw-alias-bg-subtle, rgba(127, 127, 127, 0.05));
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--dsw-alias-text-secondary, inherit);
+}
+.dge-cmd-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  cursor: pointer;
+  user-select: none;
+}
+.dge-cmd-title {
+  font-weight: 600;
+  color: var(--dsw-alias-text-primary, inherit);
+  flex-shrink: 0;
+}
+.dge-cmd-badge-err {
+  color: #ef4444;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+.dge-cmd-summary {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  opacity: 0.85;
+}
+.dge-cmd-body {
+  margin: 0;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--dsw-alias-bg-base, rgba(0, 0, 0, 0.04));
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11.5px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 360px;
+  overflow: auto;
+}
 `;
 
     function ensureStyle() {
@@ -1909,7 +1962,95 @@ window.__ModuleLoader__.load({
         );
       }
 
-      return { QuotaRingComposerBadge, WebGeminiComposerPill, WebGeminiModelOption };
+      function MachineFilteredCommandView(props) {
+        const node = props?.node;
+        const [expanded, setExpanded] = useState(false);
+
+        if (shouldHideMachineCommand(node)) {
+          return h("span", {
+            "data-dge-hidden-command": String(node?.name || ""),
+            style: { display: "none" },
+          });
+        }
+
+        const title = String(node?.name || "command");
+        const outcome = node?.outcome || null;
+        const isError = outcome?.kind === "error";
+        const isRunning = outcome === null;
+        const text = typeof outcome?.text === "string" ? outcome.text : "";
+        const firstLine = text ? text.split(/\r?\n/).find((line) => line.trim()) || text : "";
+        const summary = isRunning
+          ? "执行中…"
+          : (firstLine || (isError ? "执行失败" : "已完成"));
+        const hasMultiline = text.includes("\n");
+
+        return h(
+          "div",
+          { className: "dge-cmd-row", "data-dge-command": title },
+          h(
+            "div",
+            {
+              className: "dge-cmd-head",
+              onClick: hasMultiline ? () => setExpanded((v) => !v) : undefined,
+              title: hasMultiline ? (expanded ? "点击收起详情" : "点击展开详情") : undefined,
+            },
+            isError ? h("span", { className: "dge-cmd-badge-err" }, "失败") : null,
+            h("span", { className: "dge-cmd-title" }, title),
+            h("span", { className: "dge-cmd-summary" }, summary),
+          ),
+          hasMultiline && expanded
+            ? h("pre", { className: "dge-cmd-body" }, text)
+            : null,
+        );
+      }
+
+      return {
+        QuotaRingComposerBadge,
+        WebGeminiComposerPill,
+        WebGeminiModelOption,
+        MachineFilteredCommandView,
+      };
+    }
+
+    const MACHINE_COMMAND_KEYS = ["dsh-host", "autopin", "freefall-screen", "quota"];
+    const QUOTA_EPHEMERAL_VISIBLE_MS = 60 * 1000;
+
+    function looksLikeMachineJson(text) {
+      const s = String(text || "").trim();
+      if (!s.startsWith("{") || !s.endsWith("}")) return false;
+      return /"(?:ok|urls|sessionId|unpinned|error|target|frame|seq)"\s*:/.test(s);
+    }
+
+    function shouldHideMachineCommand(node, nowMs = Date.now()) {
+      if (!node || typeof node !== "object") return false;
+      const cmd = String(node.name || "").trim().toLowerCase();
+      const args = String(node.args || "").trim().toLowerCase();
+      const text = typeof node.outcome?.text === "string" ? node.outcome.text : "";
+
+      if (cmd === "freefall-screen") return true;
+
+      if (cmd === "autopin") {
+        if (/^(?:viewed|clear)(?:\s|$)/.test(args)) return true;
+        if (looksLikeMachineJson(text)) return true;
+        return false;
+      }
+
+      if (cmd === "dsh-host") {
+        if (/^(?:lan-ticket|probe)(?:\s|$)/.test(args)) return true;
+        if (looksLikeMachineJson(text)) return true;
+        return false;
+      }
+
+      if (cmd === "quota") {
+        if (/(?:^|\s)--?silent(?:\s|$)/.test(args)) return true;
+        const ts = Number(node.time);
+        if (Number.isFinite(ts) && ts > 0 && nowMs - ts > QUOTA_EPHEMERAL_VISIBLE_MS) {
+          return true;
+        }
+        return false;
+      }
+
+      return false;
     }
 
     function apply(ctx) {
@@ -2105,6 +2246,23 @@ window.__ModuleLoader__.load({
           } catch (err) {
             console.warn("[dsh-go-effort] failed to mount conversation.input.model.options slot:", err);
           }
+
+          for (const cmdKey of MACHINE_COMMAND_KEYS) {
+            try {
+              const offCmdView = ctx.slots.inject("conversation.chat.commandview", () =>
+                ctx.slots.register(
+                  {
+                    name: "conversation.chat.commandview",
+                    key: cmdKey,
+                  },
+                  comps.MachineFilteredCommandView,
+                ),
+              );
+              pushDisposer(disposers, offCmdView);
+            } catch (err) {
+              console.warn(`[dsh-go-effort] failed to mount commandview slot (${cmdKey}):`, err);
+            }
+          }
         }
 
         return () => {
@@ -2128,6 +2286,7 @@ window.__ModuleLoader__.load({
     exports.name = name;
     exports.inject = inject;
     exports.apply = apply;
+    exports.shouldHideMachineCommand = shouldHideMachineCommand;
     return module.exports;
   },
 });

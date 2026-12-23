@@ -699,6 +699,7 @@ export function apply(ctx, entryConfig = {}) {
     safeRegister({
       name: "quota",
       description: "查看 AGY 各模型家族的 5 小时额度、周额度与重置倒计时",
+      input: { hint: "[--silent]" },
       handler: () => {
         const summary = readQuotaSummary(Date.now(), { forceRefresh: true });
         return {
