@@ -61,6 +61,18 @@ export function listLanIpv4Addresses() {
   return Array.from(new Set(candidates.map((c) => c.address)));
 }
 
+export function isBlockedSensitivePath(targetPath) {
+  const normalized = String(targetPath || "").replaceAll("\\", "/");
+  const lowerFull = normalized.toLowerCase();
+  for (const seg of BLOCKED_SEGMENTS) {
+    if (lowerFull.includes(seg)) {
+      return true;
+    }
+  }
+  const base = path.posix.basename(normalized).toLowerCase();
+  return BLOCKED_BASENAMES.has(base);
+}
+
 export function validateTransferFilePath(rawPath) {
   const cleaned = String(rawPath || "").trim().replace(/^file:\/\//, "").split("#")[0];
   if (!cleaned || !path.isAbsolute(cleaned)) {
@@ -82,14 +94,7 @@ export function validateTransferFilePath(rawPath) {
   if (!inAllowedRoot) {
     return { ok: false, error: "路径不在允许局域网直传的范围内" };
   }
-  const lowerFull = realPath.toLowerCase();
-  for (const seg of BLOCKED_SEGMENTS) {
-    if (lowerFull.includes(seg)) {
-      return { ok: false, error: "出于安全策略，禁止直传敏感凭据文件" };
-    }
-  }
-  const base = path.basename(realPath).toLowerCase();
-  if (BLOCKED_BASENAMES.has(base)) {
+  if (isBlockedSensitivePath(realPath)) {
     return { ok: false, error: "出于安全策略，禁止直传敏感凭据文件" };
   }
   let stat;

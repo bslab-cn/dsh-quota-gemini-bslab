@@ -1015,3 +1015,19 @@ test("dsh-host probe handles missing app metadata and keeps status markdown inta
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("lan-transfer isBlockedSensitivePath 拦截 Windows 反斜杠与 POSIX 敏感凭据路径", async () => {
+  const { isBlockedSensitivePath } = await import("./lan-transfer.js");
+  // Windows 反斜杠敏感目录与敏感文件名
+  assert.equal(isBlockedSensitivePath("C:\\Users\\alice\\.ssh\\config"), true);
+  assert.equal(isBlockedSensitivePath("C:\\Users\\alice\\.aws\\credentials"), true);
+  assert.equal(isBlockedSensitivePath("C:\\Users\\alice\\.dsh\\.credentials.yaml"), true);
+  assert.equal(isBlockedSensitivePath("C:\\Users\\alice\\project\\.env"), true);
+  assert.equal(isBlockedSensitivePath("C:\\Users\\alice\\Library\\Keychains\\login.keychain"), true);
+  // POSIX 正斜杠敏感路径
+  assert.equal(isBlockedSensitivePath("/Users/alice/.ssh/id_rsa"), true);
+  assert.equal(isBlockedSensitivePath("/Users/alice/.gnupg/pubring.kbx"), true);
+  // 正常普通文件放行
+  assert.equal(isBlockedSensitivePath("C:\\Users\\alice\\Documents\\report.pdf"), false);
+  assert.equal(isBlockedSensitivePath("/Users/alice/Documents/report.pdf"), false);
+});
