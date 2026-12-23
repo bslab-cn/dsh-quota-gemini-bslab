@@ -233,6 +233,7 @@ test("reads 5h and weekly quota summary from pool.json and formats markdown", ()
   const poolPath = path.join(tmpDir, "pool.json");
   const now = Date.parse("2026-11-30T08:00:00Z");
   fs.writeFileSync(poolPath, JSON.stringify({
+    activeAccountIds: { google: "acc1", anthropic: "acc1" },
     primaryAccountId: "acc1",
     accounts: [{
       id: "acc1",
@@ -255,6 +256,16 @@ test("reads 5h and weekly quota summary from pool.json and formats markdown", ()
   const summary = readAgyPoolQuotaSummary(poolPath, now);
   assert.equal(summary.compactTag, "5h 96%(2小时30分后重置) / 周 72%(3天0小时后重置)");
   assert.equal(summary.families.length, 2);
+
+  fs.writeFileSync(poolPath, JSON.stringify({
+    activeAccountIds: { google: "acc1", anthropic: "acc2", openai: "missing" },
+    accounts: [
+      { id: "acc1", quotas: { google: { weeklyFraction: 0.8 }, anthropic: { weeklyFraction: 0.03 }, openai: { weeklyFraction: 0.12 } } },
+      { id: "acc2", quotas: { anthropic: { weeklyFraction: 0.78 }, openai: { weeklyFraction: 0.89 } } }
+    ]
+  }), "utf8");
+  const split = readAgyPoolQuotaSummary(poolPath, now);
+  assert.deepEqual(split.families.map((f) => [f.key, f.weekly]), [["google", 80], ["anthropic", 78]]);
 
   const md = formatQuotaMarkdown(summary);
   assert.match(md, /\*\*96%\*\*/);

@@ -142,8 +142,13 @@ export function handleMdCommand(rawInput, roots, state) {
   }
   const trimmed = String(rawInput || "").trim();
   const tokens = trimmed ? trimmed.split(/\s+/) : [];
-  const files = collectMarkdownFiles(roots);
-  state.lastMdList = files;
+  const isNumberSelection = /^(?:\d+)(?:\s|$)/.test(trimmed);
+  // Keep the list snapshot for follow-up pagination/TOC calls so sorting
+  // changes cannot silently point the same number at a different document.
+  const files = isNumberSelection && Array.isArray(state.lastMdList)
+    ? state.lastMdList
+    : collectMarkdownFiles(roots);
+  if (!isNumberSelection || !Array.isArray(state.lastMdList)) state.lastMdList = files;
 
   if (tokens.length === 0 || tokens[0].toLowerCase() === "list") {
     if (files.length === 0) {

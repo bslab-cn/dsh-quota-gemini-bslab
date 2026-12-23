@@ -344,17 +344,20 @@ function parseAgyPoolObject(raw, now = Date.now()) {
   const families = [];
 
   if (accounts.length > 0) {
-    const activeId = raw?.activeAccountIds?.google ?? raw?.lastActiveAccountId ?? raw?.primaryAccountId;
-    const acc = accounts.find((a) => a.id === activeId) ?? accounts[0];
-    accId = String(acc?.id ?? "");
-    const quotas = acc?.quotas && typeof acc.quotas === "object" ? acc.quotas : {};
-    const cooldowns = acc?.cooldowns && typeof acc.cooldowns === "object" ? acc.cooldowns : {};
     const familyOrder = [
       { key: "google", label: "Google (Gemini)" },
       { key: "anthropic", label: "Anthropic (Claude)" },
       { key: "openai", label: "OpenAI" }
     ];
     for (const f of familyOrder) {
+      const activeId = raw?.activeAccountIds?.[f.key];
+      const acc = activeId ? accounts.find((a) => String(a.id) === String(activeId)) : null;
+      // Quota data belongs to an account. Never borrow another family's or
+      // another account's values when ownership is absent or stale.
+      if (!acc) continue;
+      if (!accId) accId = String(acc.id ?? "");
+      const quotas = acc?.quotas && typeof acc.quotas === "object" ? acc.quotas : {};
+      const cooldowns = acc?.cooldowns && typeof acc.cooldowns === "object" ? acc.cooldowns : {};
       const q = quotas[f.key];
       if (!q || typeof q !== "object") continue;
       const fiveHour = normalizeFractionToPercent(q.remainingFraction);
