@@ -1,6 +1,6 @@
 {
   "name": "dsh-quota-gemini-bslab",
-  "version": "0.13.3",
+  "version": "0.13.4",
   "description": "DSH 与 DSH Go 多模型额度监控与免费 Gemini 算力中枢（BSLab）：内外双环 5 小时与周总额度、精确重置倒计时、思考强度直选与 /effort 覆盖、免费 600K Gemini 桌面/网页双通道直通、局域网文件传输、/md 长文阅读与 /dsh-host 远程维护。 | Dual-ring 5h/weekly quota hub for Antigravity, Claude Code, Codex & Free Gemini on DeepSeek Harness & DSH Go, with reasoning-effort picker, 600K Gemini engine & remote host ops.",
   "author": "BSLab <https://bslab.cn>",
   "icon": "./assets/icon.svg",

@@ -1,8 +1,8 @@
-# BSLab · DSH Quota & Free Gemini Hub (`dsh-quota-gemini-bslab` v0.13.3)
+# BSLab · DSH Quota & Free Gemini Hub (`dsh-quota-gemini-bslab` v0.13.4)
 
 > **简体中文** | [English](./README.en.md) | 官网：[bslab.cn](https://bslab.cn)
 >
-> **v0.13.3 更新亮点**：桌面端自动隐藏 `lan-direct` 与 `phone-bridge` 机器命令回调卡片；同步翻新中英文说明书与插件市场检索元数据。
+> **v0.13.4 更新亮点**：底栏双环与 DSH Go 手机端余量统计接入原生模型目录实现切模型零延迟联动；精准区分反重力内置 Claude 与独立 Claude 订阅双池；切到 DeepSeek 等无周池按量模型时自动切为灰色「按量」中性态，不再误显反重力余量。
 
 > [!NOTE]
 > **配套依赖说明**：
@@ -136,6 +136,12 @@ npm test
 ---
 
 ## 更新日志
+
+### v0.13.4
+- 底栏双环余量徽章接入 DSH 原生 `modelDirectories` 响应式目录与 `[data-provider-id][data-model-id]` 精准兜底，排除自家「网页池」按钮误判，切换模型后即时联动更新。
+- 服务端修复 `agent.model.current()` 与会话 `model/selection` / `request/header` 事件解析，并补齐 `codex` 通道组名额度标注与 DSH Go 手机端同步联动。
+- 保留并区分「反重力 · Claude」与「独立 Claude 订阅」两个独立额度池，不再混显或误删。
+- 切到 DeepSeek 等无固定周池的按量模型时，底栏切为中性灰色空双环「按量」态并保留全池弹窗入口，不再冒充显示反重力进度。
 
 ### v0.13.3
 - 桌面端隐藏 `lan-direct` 与 `phone-bridge` 机器命令回调卡片，减少无效视觉噪音。

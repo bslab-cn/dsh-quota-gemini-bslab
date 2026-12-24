@@ -1,8 +1,8 @@
-# BSLab · DSH Quota & Free Gemini Hub (`dsh-quota-gemini-bslab` v0.13.3)
+# BSLab · DSH Quota & Free Gemini Hub (`dsh-quota-gemini-bslab` v0.13.4)
 
 > [简体中文](./README.md) | **English** | Website: [bslab.cn](https://bslab.cn)
 >
-> **v0.13.3 Highlights**: Hides `lan-direct` and `phone-bridge` machine command callback cards on desktop, and refreshes bilingual documentation and marketplace metadata.
+> **v0.13.4 Highlights**: Reactive model-switch tracking for both desktop dual-ring badge and DSH Go mobile via native `modelDirectories` and session events, separate quota pools for Antigravity Claude vs standalone Claude subscriptions, and a neutral pay-as-you-go indicator for untracked models like DeepSeek.
 
 > [!NOTE]
 > **Optional Companion Tool**:
@@ -48,6 +48,12 @@ npm test
 ```
 
 ## Changelog
+
+### v0.13.4
+- Connected the desktop dual-ring quota badge to DSH native `modelDirectories` with `[data-provider-id][data-model-id]` DOM fallback, eliminating false matches from the adjacent Web Gemini pill so quota updates immediately when switching models.
+- Fixed server-side session model resolution (`agent.model.current()`, `model/selection` / `request/header` events, and default selection fallback), added `codex` provider group quota support, and synced updates to DSH Go mobile.
+- Preserved separate Antigravity Claude (`agy-anthropic`) and standalone Claude subscription pools when both are active.
+- Added a neutral pay-as-you-go badge state for models without fixed weekly pools (such as DeepSeek) instead of falling back to Antigravity quota.
 
 ### v0.13.3
 - Hidden `lan-direct` and `phone-bridge` machine command callback cards on desktop for a cleaner chat view.
