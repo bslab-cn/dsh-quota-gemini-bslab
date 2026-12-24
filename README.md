@@ -1,10 +1,8 @@
-# BSLab · DSH Quota & Free Gemini Hub (`dsh-quota-gemini-bslab` v0.13.1)
+# BSLab · DSH Quota & Free Gemini Hub (`dsh-quota-gemini-bslab` v0.13.3)
 
 > **简体中文** | [English](./README.en.md) | 官网：[bslab.cn](https://bslab.cn)
 >
-> **v0.13.1** 补齐 npm 安装包所需的 `lan-transfer.js` 局域网传输模块，桌面端自动隐藏手机端机器指令回调卡片并支持静默查额度；完整包含 v0.13.0 的 [Muscle Go 1.2.14](https://github.com/bslab-cn/dsh-muscle-go-bslab/releases/tag/v1.2.14) 维护状态核验与 macOS 重启修复。
->
-> *原包名 `dsh-go-effort` 全新升级更名为 `dsh-quota-gemini-bslab`（BSLab 系列插件）；内部路由与 DSH Go 手机端 100% 向下兼容。*
+> **v0.13.3 更新亮点**：桌面端自动隐藏 `lan-direct` 与 `phone-bridge` 机器命令回调卡片；同步翻新中英文说明书与插件市场检索元数据。
 
 > [!NOTE]
 > **配套依赖说明**：
@@ -102,7 +100,7 @@ dsh plugin add github:bslab-cn/dsh-quota-gemini-bslab
 ```yaml
 - insert:
     - id: dsh-go-effort
-      name: "dsh-go-effort"
+      name: "dsh-quota-gemini-bslab"
       config:
         enabled: true
         providerId: "00-effort-direct"
@@ -136,6 +134,20 @@ npm test
 - **脱敏打包与重启保护**：外包项目材料打包前自动执行敏感密钥与凭证脱敏；远程维护接口默认拦截存在在途任务时的硬重启，防止误杀正在运行的会话。
 
 ---
+
+## 更新日志
+
+### v0.13.3
+- 桌面端隐藏 `lan-direct` 与 `phone-bridge` 机器命令回调卡片，减少无效视觉噪音。
+- 翻新中英文说明书，完善插件市场双语简介、检索热词与图标双写元数据。
+
+### v0.13.2
+- 修复 Cordis 隔离代理访问 `ctx.root` 导致启动崩溃的问题并补齐回归测试。
+- 修复额度插件混装交接并保全续跑断点，保留续跑投递未知状态防止重放。
+- 支持 DSH Go 服务替换后重新挂载，按会话与授权目录固定 Markdown 编号映射。
+
+### v0.13.1
+- 补齐 npm 安装包所需的 `lan-transfer.js` 局域网传输模块与静默查额度支持。
 
 ## DSH 效率全家桶联动
 

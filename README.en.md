@@ -1,10 +1,8 @@
-# BSLab · DSH Quota & Free Gemini Hub (`dsh-quota-gemini-bslab` v0.13.1)
+# BSLab · DSH Quota & Free Gemini Hub (`dsh-quota-gemini-bslab` v0.13.3)
 
 > [简体中文](./README.md) | **English** | Website: [bslab.cn](https://bslab.cn)
 >
-> **v0.13.1** bundles `lan-transfer.js` in the npm package, hides mobile machine-command callback cards on desktop, supports silent quota queries, and includes all v0.13.0 Muscle Go 1.2.14 host-ops and macOS relaunch fixes.
->
-> *Renamed from `dsh-go-effort` to `dsh-quota-gemini-bslab` as part of the BSLab DSH plugin suite; internal routes and DSH Go mobile integrations remain 100% compatible.*
+> **v0.13.3 Highlights**: Hides `lan-direct` and `phone-bridge` machine command callback cards on desktop, and refreshes bilingual documentation and marketplace metadata.
 
 > [!NOTE]
 > **Optional Companion Tool**:
@@ -48,6 +46,20 @@ dsh plugin add github:bslab-cn/dsh-quota-gemini-bslab
 ```bash
 npm test
 ```
+
+## Changelog
+
+### v0.13.3
+- Hidden `lan-direct` and `phone-bridge` machine command callback cards on desktop for a cleaner chat view.
+- Refreshed bilingual documentation, marketplace description, search keywords, and dual icon metadata.
+
+### v0.13.2
+- Fixed startup crash when Cordis isolated proxy accessed `ctx.root`, with added regression tests.
+- Fixed mixed-install quota plugin handoff, preserved resume checkpoints, and guarded unknown resume delivery states against replay.
+- Supported remounting after DSH Go service replacement and pinned `/md` index mapping per session and authorized directory.
+
+### v0.13.1
+- Bundled `lan-transfer.js` in the npm package and added silent quota queries.
 
 ## License
 

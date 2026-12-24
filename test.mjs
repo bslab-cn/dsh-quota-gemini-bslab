@@ -672,9 +672,11 @@ test("client.js registers dual composer slots cleanly in module loader sandbox",
     "conversation.chat.commandview",
     "conversation.chat.commandview",
     "conversation.chat.commandview",
+    "conversation.chat.commandview",
+    "conversation.chat.commandview",
   ]);
   assert.deepEqual(registeredSlots.slice(0, 3).map((s) => s.id), ["dge-quota-ring-badge", "dge-web-gemini-pill", "dge-web-gemini-option"]);
-  assert.deepEqual(registeredSlots.slice(3).map((s) => s.key), ["dsh-host", "autopin", "freefall-screen", "quota"]);
+  assert.deepEqual(registeredSlots.slice(3).map((s) => s.key), ["dsh-host", "autopin", "freefall-screen", "lan-direct", "phone-bridge", "quota"]);
 
   // Render component functions in sandbox to verify v0.9.0 quota dual ring + preset/continue/handover nodes construct cleanly
   const createEl = (type, props, ...children) => ({ type, props: props || {}, children });
@@ -4193,7 +4195,7 @@ test("第2轮：client.js 轮询单飞、并发乱序防覆盖、切后台静默
   appCleanup();
   assert.equal(intervals.size, 0, "卸载后所有 setInterval 必须清空无泄漏");
   assert.equal(docListeners.get("visibilitychange")?.size || 0, 0, "document visibilitychange 监听必须移除");
-  assert.equal(slotDisposeSpy.count, 7, "{ dispose } 对象形式插槽句柄也必须被清理");
+  assert.equal(slotDisposeSpy.count, 9, "{ dispose } 对象形式插槽句柄也必须被清理");
   assert.equal(esClosed, true);
   assert.equal(esRemoved, true);
 });

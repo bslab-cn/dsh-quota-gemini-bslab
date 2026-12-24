@@ -71,9 +71,9 @@ test("dsh-go-effort package.json declares valid dshGo v1 manifest", () => {
   assert.equal(pkg.dshGo?.contributes?.panels?.length, 2);
 });
 
-test("0.13.2 npm 文件清单包含主入口静态依赖 lan-transfer.js", () => {
+test("0.13.x npm 文件清单包含主入口静态依赖 lan-transfer.js", () => {
   const pkg = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8"));
-  assert.equal(pkg.version, "0.13.2");
+  assert.match(pkg.version, /^0\.13\.\d+$/);
   assert.ok(pkg.files.includes("lan-transfer.js"));
   assert.ok(pkg.files.includes("host-ops.js"));
   assert.ok(pkg.files.includes("src/"));
