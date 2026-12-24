@@ -164,6 +164,7 @@ function resolveQuotaSnapshot(entry) {
 function shortPoolTag(entry, locale) {
   if (!entry || typeof entry !== "object") return "";
   const key = String(entry.poolKey || entry.key || "").toLowerCase();
+  if (key === "agy-anthropic") return isEnLocale(locale) ? "AGY·Claude" : "反Claude";
   if (key === "openai" || key === "codex") return "Codex";
   if (key === "anthropic" || key === "claude-code") return "Claude";
   if (key === "local-free" || key === "local") return isEnLocale(locale) ? "Local" : "本机";
@@ -175,6 +176,7 @@ function pickSummaryTargetPool(summary, activeFamilyKey = "") {
   if (!summary || typeof summary !== "object") return null;
   const families = Array.isArray(summary.families) ? summary.families : [];
   const key = String(activeFamilyKey || "").trim().toLowerCase();
+  if (key === "__untracked__") return null;
   if (key === "__omni_auto__") {
     const paid = families.filter((f) => f && !/free|local/i.test(String(f.poolKey || f.key || "")));
     const healthy = paid
@@ -182,6 +184,14 @@ function pickSummaryTargetPool(summary, activeFamilyKey = "") {
       .sort((a, b) => (b.effectiveWeekly ?? b.weekly ?? 0) - (a.effectiveWeekly ?? a.weekly ?? 0));
     if (healthy.length > 0) return healthy[0];
     if (paid.length > 0) return paid[0];
+  }
+  if (key === "agy-anthropic") {
+    return (
+      families.find((f) => f && f.key === "agy-anthropic") ||
+      families.find((f) => f && f.key === "anthropic" && f.source === "agy") ||
+      families.find((f) => f && f.key === "anthropic") ||
+      null
+    );
   }
   if (key) {
     const hit = families.find((f) => f && (f.key === key || f.poolKey === key || f.provider === key));
@@ -192,6 +202,13 @@ function pickSummaryTargetPool(summary, activeFamilyKey = "") {
 
 function buildStripData({ runtimeState, summary, activeFamilyKey = "" }, locale) {
   const effortLabel = effortDisplayName(runtimeState?.effortOverride || "auto", locale);
+  if (String(activeFamilyKey || "").trim().toLowerCase() === "__untracked__") {
+    return {
+      text: truncateText(`${effortLabel} · ${t(locale, "按量/点看全池", "Pay-as-you-go")}`, MAX_STRIP_LEN),
+      icon: "chart",
+      tone: "info",
+    };
+  }
   const primary = pickSummaryTargetPool(summary, activeFamilyKey);
   if (!primary || typeof primary !== "object") {
     return {
@@ -237,10 +254,11 @@ function buildStripData({ runtimeState, summary, activeFamilyKey = "" }, locale)
 
 function buildQuotaPanelData({ runtimeState, summary, cacheWarmthText, activeFamilyKey = "" }, locale) {
   const currentEffort = String(runtimeState?.effortOverride || "auto").toLowerCase();
+  const isUntracked = String(activeFamilyKey || "").trim().toLowerCase() === "__untracked__";
   const primary = pickSummaryTargetPool(summary, activeFamilyKey);
   const pSnap = resolveQuotaSnapshot(primary);
-  const hasFiveHour = pSnap.fiveHour !== null;
-  const hasWeekly = pSnap.weekly !== null;
+  const hasFiveHour = !isUntracked && pSnap.fiveHour !== null;
+  const hasWeekly = !isUntracked && pSnap.weekly !== null;
   const fiveHour = hasFiveHour ? pSnap.fiveHour : 0;
   const weekly = hasWeekly ? pSnap.weekly : 0;
 
@@ -277,7 +295,13 @@ function buildQuotaPanelData({ runtimeState, summary, cacheWarmthText, activeFam
   const baseRouteText = cacheWarmthText || t(locale, "点下方选项即可即时切换思考强度档位。", "Pick an effort level below to apply immediately.");
 
   let guardNotice = "";
-  if (pSnap.inCooldown || pSnap.rateLimited) {
+  if (isUntracked) {
+    guardNotice = t(
+      locale,
+      "当前模型为按量计费或未接入固定周额池，下方仍展示全部在线池余量。",
+      "Current model is pay-as-you-go or has no fixed weekly pool. Live pools are listed below.",
+    );
+  } else if (pSnap.inCooldown || pSnap.rateLimited) {
     guardNotice = t(
       locale,
       `当前主力池处于${pSnap.cooldownNote || "冷却中"}，请优先看周余量或切换富余通道。`,

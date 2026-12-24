@@ -386,6 +386,7 @@ function parseAgyPoolObject(raw, now = Date.now()) {
 
       families.push({
         key: f.key,
+        ...(f.key === "google" ? { poolKey: "agy-google", provider: "antigravity" } : {}),
         label: f.label,
         source: "agy",
         fiveHour,
@@ -550,10 +551,23 @@ export function createQuotaStateBus({
       const omniPools = omniRes.data ? parseOmniQuotaObject(omniRes.data, now, readTray(traySig)) : [];
       const degraded = Boolean(poolRes.degraded || omniRes.degraded);
 
-      // 仅当独立 Claude 池真正活跃且有真实数值（非 statusOnly）时才替换隐藏反重力自带 Claude
-      const hasValidStandaloneAnthropic = omniPools.some(
+      // 当独立 Claude 池真正活跃且有真实数值（非 statusOnly）时，保留反重力自带 Claude 为独立 agy-anthropic 条目
+      const hasValidStandaloneAnthropic = Boolean(resolvedOmniPath) && omniPools.some(
         (op) => op.key === "anthropic" && !op.statusOnly && (op.weekly !== null || op.fiveHour !== null)
       );
+
+      if (hasValidStandaloneAnthropic) {
+        const agyClaudeIdx = families.findIndex((f) => f.key === "anthropic" && f.source === "agy");
+        if (agyClaudeIdx >= 0) {
+          families[agyClaudeIdx] = {
+            ...families[agyClaudeIdx],
+            key: "agy-anthropic",
+            poolKey: "agy-anthropic",
+            provider: "antigravity",
+            label: "反重力 · Claude"
+          };
+        }
+      }
 
       for (const op of omniPools) {
         const isFreePool = /free/i.test(String(op.poolKey || "")) || op.key === "local" || op.key === "local-free" || op.key === "gemini-free";
@@ -568,14 +582,6 @@ export function createQuotaStateBus({
           families[existingIdx] = { ...op };
         } else {
           families.push(op);
-        }
-      }
-
-      if (resolvedOmniPath && hasValidStandaloneAnthropic) {
-        for (let i = families.length - 1; i >= 0; i -= 1) {
-          if (families[i].key === "anthropic" && families[i].source === "agy") {
-            families.splice(i, 1);
-          }
         }
       }
 

@@ -31,6 +31,8 @@ import {
   handleWebGeminiCommand,
   QUOTA_API_PATH,
   inferQuotaFamilyFromModel,
+  selectFamilyForQuota,
+  extractSessionModelInfo,
   handleQuotaHttpRequest
 } from "./index.js";
 import { formatCacheWarmthStatus } from "./src/effort/quota.js";
@@ -3922,8 +3924,20 @@ test("readAgyPoolQuotaSummary 动态融合 omni-link 多池余量，退订池自
 
   const summary = readAgyPoolQuotaSummary(poolPath, now, omniPath);
   assert.ok(summary);
-  // 应只保留 Google + 独立 Claude（覆盖反重力自带 Claude）+ OpenAI (Codex)，绝不重复显示两行 Claude
-  assert.equal(summary.families.length, 3);
+  // 应保留 4 池：Google + 反重力自带 Claude (agy-anthropic) + 独立 Claude (omni) + OpenAI (Codex)
+  assert.equal(summary.families.length, 4);
+  const googleFam = summary.families.find((f) => f.key === "google");
+  assert.equal(googleFam.poolKey, "agy-google");
+  assert.equal(googleFam.provider, "antigravity");
+
+  const agyClaude = summary.families.find((f) => f.key === "agy-anthropic");
+  assert.ok(agyClaude);
+  assert.equal(agyClaude.source, "agy");
+  assert.equal(agyClaude.poolKey, "agy-anthropic");
+  assert.equal(agyClaude.provider, "antigravity");
+  assert.equal(agyClaude.label, "反重力 · Claude");
+  assert.equal(agyClaude.weekly, 88);
+
   const codexFam = summary.families.find((f) => f.key === "openai");
   assert.equal(codexFam.weekly, 99);
   assert.equal(codexFam.fiveHour, null);
@@ -3939,6 +3953,7 @@ test("readAgyPoolQuotaSummary 动态融合 omni-link 多池余量，退订池自
   assert.equal(inferQuotaFamilyFromModel("gpt-6.3-astra"), "openai");
   assert.equal(inferQuotaFamilyFromModel("codex__gpt-6.2-sol@@ultra"), "openai");
   assert.equal(inferQuotaFamilyFromModel("claude-code__claude-opus-5-5@@max"), "anthropic");
+  assert.equal(inferQuotaFamilyFromModel("antigravity__claude-opus-5-5@@high"), "agy-anthropic");
   assert.equal(inferQuotaFamilyFromModel("claude-fable-5-2"), "anthropic");
   assert.equal(formatEffortLabel("ultra", "Ultra", "zh"), "极智多代理 (ultra)");
   assert.equal(formatEffortLabel("persistent", "Persistent", "zh"), "持久深挖 (persistent)");
@@ -4663,6 +4678,382 @@ test("apply 与 client.js 兼容严格 Cordis 隔离代理（访问 ctx.root 抛
     if (origWindow !== undefined) globalThis.window = origWindow;
     if (origDocument !== undefined) globalThis.document = origDocument;
   }
+});
+
+test("extractSessionModelInfo 按 AgentModel > 事件流 > 旧字段 > 默认选择 精准解析", () => {
+  // 1) agent.model.current() 优先
+  assert.deepEqual(
+    extractSessionModelInfo(
+      { model: { current: () => ({ provider: "codex", model: "gpt-6.3-astra" }) } },
+      { snapshotEvents: () => [{ type: "model/selection", data: { provider: "antigravity", model: "gemini-4-neon" } }] },
+      { provider: "deepseek-official", model: "deepseek-flash" }
+    ),
+    { provider: "codex", model: "gpt-6.3-astra" }
+  );
+
+  // 2) agent.model.recordedSelection() 兜底
+  assert.deepEqual(
+    extractSessionModelInfo(
+      { model: { recordedSelection: () => ({ provider: "antigravity", model: "claude-opus-5-5" }) } },
+      null,
+      null
+    ),
+    { provider: "antigravity", model: "claude-opus-5-5" }
+  );
+
+  // 3) session 事件流倒序：最新 model/selection 优先于旧 request/header
+  assert.deepEqual(
+    extractSessionModelInfo(
+      null,
+      {
+        snapshotEvents: () => [
+          { type: "request/header", data: { header: { config: { provider: "antigravity", model: "gemini-4-neon" } } } },
+          { type: "model/selection", data: { provider: "deepseek-official", model: "deepseek-flash" } }
+        ]
+      },
+      { provider: "antigravity", model: "gemini-4-carbon" }
+    ),
+    { provider: "deepseek-official", model: "deepseek-flash" }
+  );
+
+  // 4) 后续 request/header 晚于 model/selection 时取最新 request/header
+  assert.deepEqual(
+    extractSessionModelInfo(
+      null,
+      {
+        snapshotEvents: () => [
+          { type: "model/selection", data: { provider: "antigravity", model: "gemini-4-neon" } },
+          { type: "request/header", data: { header: { config: { provider: "anthropic", model: "claude-opus-5-6" } } } }
+        ]
+      },
+      null
+    ),
+    { provider: "anthropic", model: "claude-opus-5-6" }
+  );
+
+  // 5) 空白会话回退 agentDefaultModel.currentSelection()
+  assert.deepEqual(
+    extractSessionModelInfo(null, null, { provider: "codex", model: "gpt-6.2-sol" }),
+    { provider: "codex", model: "gpt-6.2-sol" }
+  );
+});
+
+test("inferQuotaFamilyFromModel 与 handleQuotaHttpRequest 区分反重力Claude/独立Claude/Codex并标出DeepSeek无周池", async () => {
+  assert.equal(inferQuotaFamilyFromModel("gemini-4-neon", "antigravity"), "google");
+  assert.equal(inferQuotaFamilyFromModel("claude-opus-5-5", "antigravity"), "agy-anthropic");
+  assert.equal(inferQuotaFamilyFromModel("claude-opus-5-6", "anthropic"), "anthropic");
+  assert.equal(inferQuotaFamilyFromModel("gpt-6.3-astra", "codex"), "openai");
+  assert.equal(inferQuotaFamilyFromModel("deepseek-flash", "deepseek-official"), "");
+  assert.equal(inferQuotaFamilyFromModel("deepseek-reasoner", "deepseek-account"), "");
+  assert.equal(inferQuotaFamilyFromModel("deepseek-chat", ""), "");
+  assert.equal(inferQuotaFamilyFromModel("glm-5-pro", "zhipu-coding"), "");
+  assert.equal(inferQuotaFamilyFromModel("antigravity__claude-opus-5-5@@high", "effort-direct"), "agy-anthropic");
+
+  const multiSummary = {
+    accountCount: 1,
+    omniPoolCount: 2,
+    degraded: false,
+    compactTag: "",
+    primary: { key: "google", poolKey: "agy-google", provider: "antigravity", label: "Google (Gemini)", fiveHour: 80, weekly: 55 },
+    families: [
+      { key: "google", poolKey: "agy-google", provider: "antigravity", label: "Google (Gemini)", source: "agy", fiveHour: 80, weekly: 55 },
+      { key: "agy-anthropic", poolKey: "agy-anthropic", provider: "antigravity", label: "反重力 · Claude", source: "agy", fiveHour: 60, weekly: 39 },
+      { key: "anthropic", poolKey: "claude-code", provider: "claude-code", label: "Claude (独立 pro)", source: "omni", fiveHour: 90, weekly: 74 },
+      { key: "openai", poolKey: "codex", provider: "codex", label: "OpenAI (Codex)", source: "omni", fiveHour: null, weekly: 33 }
+    ]
+  };
+
+  assert.equal(selectFamilyForQuota(multiSummary, "agy-anthropic", { hasExplicitSelection: true })?.weekly, 39);
+  assert.equal(selectFamilyForQuota(multiSummary, "anthropic", { hasExplicitSelection: true })?.weekly, 74);
+  assert.equal(selectFamilyForQuota(multiSummary, "", { hasExplicitSelection: true }), null);
+
+  const query = async (qs) => {
+    const out = { status: 0, body: "" };
+    await handleQuotaHttpRequest(
+      { method: "GET", url: `${QUOTA_API_PATH}?${qs}` },
+      { writeHead(s) { out.status = s; }, end(b) { out.body = String(b || ""); } },
+      {},
+      { readQuotaSummaryAsync: async () => multiSummary }
+    );
+    assert.equal(out.status, 200);
+    return JSON.parse(out.body);
+  };
+
+  const g = await query("sessionId=s1&provider=antigravity&model=gemini-4-neon");
+  assert.equal(g.activeFamily, "google");
+  assert.equal(g.active.weekly, 55);
+  assert.equal(g.untracked, false);
+
+  const agyC = await query("sessionId=s1&provider=antigravity&model=claude-opus-5-5");
+  assert.equal(agyC.activeFamily, "agy-anthropic");
+  assert.equal(agyC.active.weekly, 39);
+  assert.equal(agyC.untracked, false);
+
+  const indC = await query("sessionId=s1&provider=anthropic&model=claude-opus-5-6");
+  assert.equal(indC.activeFamily, "anthropic");
+  assert.equal(indC.active.weekly, 74);
+  assert.equal(indC.untracked, false);
+
+  const codex = await query("sessionId=s1&provider=codex&model=gpt-6.3-astra");
+  assert.equal(codex.activeFamily, "openai");
+  assert.equal(codex.active.weekly, 33);
+  assert.equal(codex.untracked, false);
+
+  const ds = await query("sessionId=s1&provider=deepseek-official&model=deepseek-flash");
+  assert.equal(ds.activeFamily, null);
+  assert.equal(ds.active, null);
+  assert.equal(ds.untracked, true);
+  assert.equal(ds.activeProvider, "deepseek-official");
+  assert.equal(ds.sessionId, "s1");
+});
+
+test("client.js 沙箱回归：防自家 WebGeminiComposerPill 误导 + modelDirectories 实时切换 5 模型 + 按量中性态", async () => {
+  const clientCode = fs.readFileSync(new URL("./client.js", import.meta.url), "utf8");
+  const comps = {};
+  const slotMeta = {};
+  const slotDisposeSpy = { count: 0 };
+  const intervals = new Map();
+  let nextTimerId = 1;
+  let currentHooksTarget = null;
+  const reactProxy = {
+    Fragment: "Fragment",
+    createElement: (type, props, ...children) => ({ type, props: props || {}, children }),
+    useState: (...args) => currentHooksTarget.useState(...args),
+    useRef: (...args) => currentHooksTarget.useRef(...args),
+    useCallback: (...args) => currentHooksTarget.useCallback(...args),
+    useEffect: (...args) => currentHooksTarget.useEffect(...args)
+  };
+  function createHooksRuntime() {
+    const states = [];
+    const refs = [];
+    const callbacks = [];
+    const effects = [];
+    let si = 0; let ri = 0; let ci = 0; let ei = 0;
+    let currentComp = null; let currentProps = null;
+    const impl = {
+      useState(init) {
+        const i = si++;
+        if (!(i in states)) states[i] = typeof init === "function" ? init() : init;
+        return [states[i], (v) => { states[i] = typeof v === "function" ? v(states[i]) : v; }];
+      },
+      useRef(init) {
+        const i = ri++;
+        if (!(i in refs)) refs[i] = { current: init };
+        return refs[i];
+      },
+      useCallback(fn, deps) {
+        const i = ci++;
+        const p = callbacks[i];
+        if (!p || !deps || !p.deps || deps.some((d, k) => d !== p.deps[k])) callbacks[i] = { fn, deps };
+        return callbacks[i].fn;
+      },
+      useEffect(fn, deps) {
+        const i = ei++;
+        const p = effects[i];
+        if (!p || !deps || !p.deps || deps.some((d, k) => d !== p.deps[k])) effects[i] = { fn, deps, cleanup: p?.cleanup, needsRun: true };
+      }
+    };
+    return {
+      render(comp, props) {
+        currentHooksTarget = impl;
+        currentComp = comp;
+        currentProps = props;
+        si = 0; ri = 0; ci = 0; ei = 0;
+        const tree = currentComp(currentProps);
+        for (const e of effects) {
+          if (e && e.needsRun) {
+            e.needsRun = false;
+            if (typeof e.cleanup === "function") e.cleanup();
+            e.cleanup = e.fn();
+          }
+        }
+        return tree;
+      },
+      setRef(idx, val) { refs[idx] = { current: val }; },
+      rerender() { return this.render(currentComp, currentProps); },
+      unmount() {
+        for (const e of effects) {
+          if (e && typeof e.cleanup === "function") { e.cleanup(); e.cleanup = null; }
+        }
+      }
+    };
+  }
+
+  const quotaPayload = {
+    ok: true,
+    available: true,
+    accountCount: 1,
+    omniPoolCount: 2,
+    sessionId: "sess-live",
+    activeFamily: "google",
+    active: { key: "google", poolKey: "agy-google", provider: "antigravity", label: "Google (Gemini)", fiveHour: 80, weekly: 55 },
+    primary: { key: "google", poolKey: "agy-google", provider: "antigravity", label: "Google (Gemini)", fiveHour: 80, weekly: 55 },
+    families: [
+      { key: "google", poolKey: "agy-google", provider: "antigravity", label: "Google (Gemini)", source: "agy", fiveHour: 80, weekly: 55 },
+      { key: "agy-anthropic", poolKey: "agy-anthropic", provider: "antigravity", label: "反重力 · Claude", source: "agy", fiveHour: 60, weekly: 39 },
+      { key: "anthropic", poolKey: "claude-code", provider: "claude-code", label: "Claude (独立 pro)", source: "omni", fiveHour: 90, weekly: 74 },
+      { key: "openai", poolKey: "codex", provider: "codex", label: "OpenAI (Codex)", source: "omni", fiveHour: null, weekly: 33 }
+    ]
+  };
+
+  let storeUnsubCount = 0;
+  let currentSnap = {
+    current: { provider: "antigravity", model: "gemini-4-neon" },
+    groups: [
+      { id: "deepseek-official", models: [{ id: "deepseek-flash", name: "DeepSeek Flash" }] }
+    ]
+  };
+  const storeListeners = new Set();
+  const mockStore = {
+    getSnapshot: () => currentSnap,
+    subscribe(fn) {
+      storeListeners.add(fn);
+      return () => {
+        storeUnsubCount += 1;
+        storeListeners.delete(fn);
+      };
+    }
+  };
+  const emitSelection = (provider, model) => {
+    currentSnap = { ...currentSnap, pending: null, current: { provider, model } };
+    for (const fn of [...storeListeners]) fn();
+  };
+
+  const sandbox = {
+    console,
+    AbortController,
+    URLSearchParams,
+    CustomEvent: class CustomEvent { constructor(t, i = {}) { this.type = t; this.detail = i.detail; } },
+    setInterval(fn, ms) { const id = nextTimerId++; intervals.set(id, { fn, ms }); return id; },
+    clearInterval(id) { intervals.delete(id); },
+    document: {
+      hidden: false,
+      visibilityState: "visible",
+      head: { appendChild() {} },
+      body: {},
+      getElementById() { return null; },
+      createElement() { return { id: "", textContent: "", remove() {} }; },
+      addEventListener() {},
+      removeEventListener() {}
+    },
+    fetch: async () => ({ ok: true, status: 200, json: async () => quotaPayload }),
+    window: {
+      location: { pathname: "/sess-live", search: "", hash: "" },
+      innerWidth: 1200,
+      innerHeight: 800,
+      setInterval(fn, ms) { const id = nextTimerId++; intervals.set(id, { fn, ms }); return id; },
+      clearInterval(id) { intervals.delete(id); },
+      addEventListener() {},
+      removeEventListener() {},
+      dispatchEvent() {},
+      __ModuleLoader__: {
+        load({ factory }) {
+          sandbox.__loadedMod = factory((id) => {
+            if (id === "react") return reactProxy;
+            if (id === "react-dom") return { createPortal: (n) => n };
+            throw new Error(`unexpected require: ${id}`);
+          });
+        }
+      }
+    }
+  };
+
+  vm.runInNewContext(clientCode, sandbox, { filename: "client.js" });
+  let appCleanup = null;
+  let useDir = false;
+  sandbox.__loadedMod.apply({
+    get(key) {
+      if (key === "modelDirectories" && useDir) {
+        return { directoryFor: () => ({ store: mockStore }) };
+      }
+      return null;
+    },
+    slots: {
+      inject(_name, fn) { return fn(); },
+      register(meta, comp) {
+        comps[meta.id] = comp;
+        slotMeta[meta.id] = meta;
+        return { dispose() { slotDisposeSpy.count += 1; } };
+      }
+    },
+    effect(fn) { appCleanup = fn(); }
+  });
+
+  // 场景 A：DOM 中前面是自家 WebGeminiComposerPill（title 含 Gemini），后面是 [data-provider-id="codex"][data-model-id="gpt-6.3-astra"]
+  const fakePillBtn = {
+    className: "dge-pill-btn",
+    getAttribute(k) {
+      if (k === "data-dge-web-pill") return "1";
+      if (k === "title") return "当前走反重力额度池，点击可切换至 Gemini 网页免费池";
+      return null;
+    },
+    textContent: "网页池",
+    closest: () => null
+  };
+  const fakeCodexSpan = {
+    className: "",
+    getAttribute(k) {
+      if (k === "data-provider-id") return "codex";
+      if (k === "data-model-id") return "gpt-6.3-astra";
+      return null;
+    },
+    textContent: "GPT-6.3 Astra",
+    closest: () => null
+  };
+  const fakeScope = {
+    querySelector: (sel) => (sel.includes("data-provider-id") ? fakeCodexSpan : null),
+    querySelectorAll: (sel) => {
+      if (sel.includes("data-provider-id")) return [fakeCodexSpan];
+      return [fakePillBtn];
+    }
+  };
+  const fakeBadgeBtn = {
+    getAttribute: (k) => (k === "data-dge-quota-badge" ? "1" : null),
+    closest: (sel) => (sel === "form" ? fakeScope : null),
+    parentElement: { parentElement: fakeScope }
+  };
+
+  const domProps = slotMeta["dge-quota-ring-badge"].inject("sess-live");
+  const rtA = createHooksRuntime();
+  rtA.setRef(0, fakeBadgeBtn);
+  rtA.render(comps["dge-quota-ring-badge"], domProps);
+  await new Promise((r) => setTimeout(r, 10));
+  const btnA = rtA.rerender().children[0];
+  assert.equal(btnA.props["data-dge-quota-family"], "codex", "必须精确识别 Codex 触发器，绝不被前面的自家 WebGeminiComposerPill 误导为 google");
+  assert.equal(btnA.children[1].children[0], "33%");
+  rtA.unmount();
+
+  // 场景 B：通过 modelDirectories 响应式切换 5 个模型
+  useDir = true;
+  const dirProps = slotMeta["dge-quota-ring-badge"].inject("sess-live");
+  const rtB = createHooksRuntime();
+  rtB.render(comps["dge-quota-ring-badge"], dirProps);
+  await new Promise((r) => setTimeout(r, 10));
+
+  const checkSwitch = (prov, model, expectedFamily, expectedText) => {
+    emitSelection(prov, model);
+    const tree = rtB.rerender();
+    const btn = tree.children[0];
+    assert.equal(btn.props["data-dge-quota-family"], expectedFamily, `${prov}/${model} family mismatch`);
+    assert.equal(btn.children[1].children[0], expectedText, `${prov}/${model} text mismatch`);
+  };
+  checkSwitch("antigravity", "gemini-4-neon", "agy-google", "55%");
+  checkSwitch("codex", "gpt-6.3-astra", "codex", "33%");
+  checkSwitch("antigravity", "claude-opus-5-5", "agy-anthropic", "39%");
+  checkSwitch("anthropic", "claude-opus-5-6", "claude-code", "74%");
+  checkSwitch("deepseek-official", "deepseek-flash", "untracked", "按量");
+
+  const dsTree = rtB.rerender();
+  assert.ok(dsTree.children[0].props.className.includes("is-untracked"));
+  const popEl = dsTree.children[1];
+  assert.equal(popEl.props.data.untracked, true);
+  assert.equal(popEl.props.data.activeFamily, null);
+  assert.equal(popEl.props.data.displayModelLabel, "DeepSeek Flash");
+
+  rtB.unmount();
+  appCleanup();
+  assert.equal(storeUnsubCount, 1, "modelDirectories 订阅必须在卸载时释放");
+  assert.equal(slotDisposeSpy.count, 9, "插槽总数必须保持恰好 9 个");
 });
 
 

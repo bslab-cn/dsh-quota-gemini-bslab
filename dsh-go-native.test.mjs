@@ -464,3 +464,62 @@ test("dsh-go-effort native strip & panel follow active session model family (Cod
   off3();
   host.dispose();
 });
+
+test("dsh-go-effort native strip & panel support agy-anthropic and __untracked__ pay-as-you-go state", async () => {
+  const host = createFakeBridgeCtx({ withDshGo: true });
+  const runtimeState = { effortOverride: "auto" };
+  const summary = {
+    primary: { key: "google", label: "Google (Gemini)", fiveHour: 80, weekly: 55, effectiveFiveHour: 80, effectiveWeekly: 55 },
+    families: [
+      { key: "google", poolKey: "agy-google", label: "Google (Gemini)", fiveHour: 80, weekly: 55, effectiveFiveHour: 80, effectiveWeekly: 55 },
+      { key: "agy-anthropic", poolKey: "agy-anthropic", provider: "antigravity", label: "反重力 · Claude", fiveHour: 60, weekly: 39, effectiveFiveHour: 60, effectiveWeekly: 39 },
+      { key: "anthropic", poolKey: "claude-code", provider: "claude-code", label: "Claude (独立 pro)", fiveHour: 90, weekly: 74, effectiveFiveHour: 90, effectiveWeekly: 74 },
+    ],
+  };
+
+  const agyClaudeStrip = buildStripData({ runtimeState, summary, activeFamilyKey: "agy-anthropic" }, "zh-CN");
+  assert.match(agyClaudeStrip.text, /反Claude周39%/);
+  assert.match(agyClaudeStrip.text, /5h60%/);
+  assert.ok([...agyClaudeStrip.text].length <= 24);
+
+  const untrackedStrip = buildStripData({ runtimeState, summary, activeFamilyKey: "__untracked__" }, "zh-CN");
+  assert.match(untrackedStrip.text, /按量/);
+  assert.equal(untrackedStrip.tone, "info");
+  assert.doesNotMatch(untrackedStrip.text, /55%|80%/);
+
+  const untrackedPanel = buildQuotaPanelData({ runtimeState, summary, activeFamilyKey: "__untracked__" }, "zh-CN");
+  assert.equal(untrackedPanel.weeklyDisplay, "—");
+  assert.equal(untrackedPanel.fiveHourDisplay, "—");
+  assert.match(untrackedPanel.routeText, /按量计费/);
+  assert.equal(untrackedPanel.families.length, 3);
+
+  // Also verify withDirectQuota supports provider.id === "codex"
+  const dir = mkdtempSync(join(tmpdir(), "effort-codex-quota-"));
+  try {
+    const { execFileSync } = await import("node:child_process");
+    const { fileURLToPath } = await import("node:url");
+    execFileSync(process.execPath, ["--input-type=module", "-e", `
+      import assert from 'node:assert/strict';
+      import fs from 'node:fs';
+      import path from 'node:path';
+      import { apply } from './index.js';
+      import { DEFAULT_OMNI_QUOTA_PATH as omni } from './src/effort/quota.js';
+      fs.mkdirSync(path.dirname(omni), { recursive: true });
+      fs.writeFileSync(omni, JSON.stringify({
+        pools: { codex: { key: 'codex', family: 'openai', fiveHour: 92, weekly: 33, updatedAt: new Date().toISOString() } }
+      }));
+      const llm = { listProviders: () => [{ id: 'codex', name: 'Codex 直连' }], registerAdapter: () => () => {} };
+      const cleanups = [];
+      apply({ llm, effect(fn) { cleanups.push(fn()); } }, { registerDirectProvider: false, resumeQueuePath: null, sourceProviders: ['codex'] });
+      assert.equal(llm.listProviders()[0].name, 'Codex 直连 (5h 92% · 周 33%)');
+      cleanups.reverse().forEach(fn => fn?.());
+    `], {
+      cwd: fileURLToPath(new URL(".", import.meta.url)),
+      env: { ...process.env, HOME: dir, USERPROFILE: dir, DSH_HOME: join(dir, ".dsh") },
+      timeout: 10_000,
+    });
+  } finally {
+    host.dispose();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -67,6 +67,8 @@ export {
   isAllowedOrigin,
   installManualEffortLlmStreamHook,
   inferQuotaFamilyFromModel,
+  selectFamilyForQuota,
+  extractSessionModelInfo,
   handleQuotaHttpRequest,
   OUTSOURCE_API_PATH,
   WEB_GEMINI_MODELS,
@@ -177,7 +179,11 @@ const QUOTA_POLL_INTERVAL_MS = 120_000;
 
 // DSH Go 从 models/catalog 的组名识别额度，不能把反重力内置 Claude 当成独立订阅。
 function withDirectQuota(provider, families) {
-  const key = provider?.id === "openai-codex" ? "codex" : provider?.id === "anthropic" ? "claude-code" : null;
+  const key = (provider?.id === "codex" || provider?.id === "openai-codex")
+    ? "codex"
+    : provider?.id === "anthropic"
+      ? "claude-code"
+      : null;
   if (!key || !provider.name || /(?:5h|周|weekly)\s*\d+%/i.test(provider.name)) return provider;
   const pool = families.find((f) => f.source === "omni" && f.poolKey === key);
   if (!pool) return provider;
@@ -198,19 +204,51 @@ function sendEffortJson(res, status, data) {
   res.end(body);
 }
 
+const UNTRACKED_PROVIDER_RE = /(?:deepseek|openrouter|moonshot|kimi|zhipu|glm|minimax|qwen|dashscope|bailian|siliconflow|doubao|volcengine|ark|xai|grok|mistral|groq|together|fireworks|perplexity|bedrock|vertex|azure)/;
+
 function inferQuotaFamilyFromModel(modelId, providerId = "") {
-  const combined = `${String(providerId || "").trim()} ${String(modelId || "").trim()}`.trim().toLowerCase();
+  let effectiveProvider = String(providerId || "").trim().toLowerCase();
+  let effectiveModel = String(modelId || "").trim().toLowerCase();
+
+  if (
+    (!effectiveProvider || effectiveProvider === "effort-direct" || effectiveProvider === "00-effort-direct") &&
+    effectiveModel.includes("__")
+  ) {
+    const sepIdx = effectiveModel.indexOf("__");
+    const maybeProv = effectiveModel.slice(0, sepIdx).trim();
+    const rest = effectiveModel.slice(sepIdx + 2).split("@@")[0].trim();
+    if (maybeProv) effectiveProvider = maybeProv;
+    if (rest) effectiveModel = rest;
+  }
+
+  const combined = `${effectiveProvider} ${effectiveModel}`.trim();
   if (!combined) return "";
   if (/(local-free|本机免费|omlx|ollama|lmstudio)/.test(combined)) return "local-free";
   if (/(gemini-free|免费双子星|free-dock|web-gemini)/.test(combined)) return "gemini-free";
   if (/(00-omni-auto|omni-auto|智驭)/.test(combined)) return "__omni_auto__";
-  if (/(claude|anthropic|sonnet|opus|haiku|fable)/.test(combined)) return "anthropic";
-  if (/(^gpt|\bgpt[-_ ]|\/gpt|__gpt|openai|gpt-oss|codex|astra|sol|terra|luna|\bo1-|\bo3-|\bo4-)/.test(combined)) return "openai";
-  if (/(gemini|google|antigravity|neon|carbon|helium|hydrogen|argon|flash|pro)/.test(combined)) return "google";
+
+  if (effectiveProvider === "antigravity" || effectiveProvider === "agy") {
+    if (/(claude|anthropic|sonnet|opus|haiku|fable)/.test(effectiveModel)) return "agy-anthropic";
+    if (/(gpt-oss|openai|\bgpt[-_ ])/.test(effectiveModel)) return "openai";
+    return "google";
+  }
+  if (effectiveProvider === "anthropic" || effectiveProvider === "claude-code" || effectiveProvider === "claude") {
+    return "anthropic";
+  }
+  if (effectiveProvider === "codex" || effectiveProvider === "openai-codex" || effectiveProvider === "openai") {
+    return "openai";
+  }
+  if (UNTRACKED_PROVIDER_RE.test(effectiveProvider) || /deepseek/.test(effectiveModel)) {
+    return "";
+  }
+
+  if (/(claude|anthropic|sonnet|opus|haiku|fable)/.test(effectiveModel)) return "anthropic";
+  if (/(^gpt|\bgpt[-_ ]|\/gpt|__gpt|openai|gpt-oss|codex|astra|sol|terra|luna|\bo1-|\bo3-|\bo4-)/.test(effectiveModel)) return "openai";
+  if (/(gemini|google|antigravity|neon|carbon|helium|hydrogen|argon)/.test(effectiveModel)) return "google";
   return "";
 }
 
-function selectFamilyForQuota(summary, inferredFamily) {
+function selectFamilyForQuota(summary, inferredFamily, { hasExplicitSelection = false } = {}) {
   if (!summary || !Array.isArray(summary.families) || summary.families.length === 0) return null;
   if (inferredFamily === "__omni_auto__") {
     const paid = summary.families.filter((f) => f && !/free|local/i.test(String(f.poolKey || f.key || "")));
@@ -220,13 +258,109 @@ function selectFamilyForQuota(summary, inferredFamily) {
     if (healthy.length > 0) return healthy[0];
     if (paid.length > 0) return paid[0];
   }
+  if (inferredFamily === "agy-anthropic") {
+    return (
+      summary.families.find((f) => f && f.key === "agy-anthropic") ||
+      summary.families.find((f) => f && f.key === "anthropic" && f.source === "agy") ||
+      summary.families.find((f) => f && f.key === "anthropic") ||
+      null
+    );
+  }
   if (inferredFamily) {
     const exact = summary.families.find(
       (f) => f && (f.key === inferredFamily || f.poolKey === inferredFamily || f.provider === inferredFamily)
     );
     if (exact) return exact;
   }
+  if (hasExplicitSelection) return null;
   return summary.primary || summary.families[0];
+}
+
+function normalizeModelChoice(raw) {
+  if (!raw) return null;
+  if (typeof raw === "string") {
+    const model = raw.trim();
+    return model ? { provider: "", model } : null;
+  }
+  if (typeof raw === "object") {
+    const provider = String(raw.provider ?? raw.providerId ?? "").trim();
+    const model = String(raw.model ?? raw.modelId ?? raw.id ?? raw.name ?? "").trim();
+    if (provider || model) return { provider, model };
+  }
+  return null;
+}
+
+function extractSessionModelInfo(agent, sess, defaultSelection = null) {
+  try {
+    // 1. 现版 DSH AgentModel 实例：current() / recordedSelection()
+    if (agent?.model) {
+      if (typeof agent.model.current === "function") {
+        const cur = normalizeModelChoice(agent.model.current());
+        if (cur && (cur.model || cur.provider)) return cur;
+      }
+      if (typeof agent.model.recordedSelection === "function") {
+        const rec = normalizeModelChoice(agent.model.recordedSelection());
+        if (rec && (rec.model || rec.provider)) return rec;
+      }
+    }
+
+    // 2. session 事件流倒序查最新 model/selection 或 request/header
+    const events = (() => {
+      if (typeof sess?.snapshotEvents === "function") return sess.snapshotEvents();
+      if (Array.isArray(sess?.ownEvents)) return sess.ownEvents;
+      if (typeof sess?.ownEvents === "function") return sess.ownEvents();
+      if (Array.isArray(sess?.log)) return sess.log;
+      if (Array.isArray(sess?.events)) return sess.events;
+      return null;
+    })();
+    if (Array.isArray(events) && events.length > 0) {
+      for (let i = events.length - 1; i >= 0; i -= 1) {
+        const ev = events[i];
+        if (!ev || typeof ev !== "object") continue;
+        if (ev.type === "model/selection") {
+          const hit = normalizeModelChoice(ev.data);
+          if (hit && (hit.model || hit.provider)) return hit;
+        } else if (ev.type === "request/header") {
+          const cfg = ev.data?.header?.config ?? ev.data?.config ?? null;
+          const hit = normalizeModelChoice(cfg);
+          if (hit && (hit.model || hit.provider)) return hit;
+        }
+      }
+    }
+
+    // 3. 兼容旧字段兜底
+    const rawCandidates = [
+      agent?.model,
+      agent?.session?.model,
+      agent?.session?.header?.model,
+      sess?.model,
+      sess?.header?.model,
+      sess?.lastModel
+    ];
+    let provider = String(
+      agent?.provider ?? agent?.session?.provider ?? sess?.provider ?? sess?.header?.provider ?? ""
+    ).trim();
+    for (const rawModel of rawCandidates) {
+      if (!rawModel) continue;
+      if (typeof rawModel === "string" && rawModel.trim()) {
+        return { provider, model: rawModel.trim() };
+      }
+      if (typeof rawModel === "object") {
+        const id = String(rawModel.id ?? rawModel.model ?? rawModel.name ?? "").trim();
+        const prov = String(rawModel.provider ?? "").trim();
+        if (prov && !provider) provider = prov;
+        if (id) return { provider, model: id };
+      }
+    }
+
+    // 4. 空白新会话默认选择兜底
+    const def = normalizeModelChoice(defaultSelection);
+    if (def && (def.model || def.provider)) return def;
+
+    return { provider, model: "" };
+  } catch {
+    return { provider: "", model: "" };
+  }
 }
 
 async function handleQuotaHttpRequest(req, res, cfg, opts = {}) {
@@ -263,8 +397,11 @@ async function handleQuotaHttpRequest(req, res, cfg, opts = {}) {
       ok: true,
       available: false,
       accountCount: 0,
+      sessionId,
       activeFamily: null,
+      activeProvider: "",
       activeModel: "",
+      untracked: false,
       primary: null,
       active: null,
       compactTag: "",
@@ -276,7 +413,7 @@ async function handleQuotaHttpRequest(req, res, cfg, opts = {}) {
 
   let activeModel = requestedModel;
   let activeProvider = requestedProvider;
-  if (!activeModel && sessionId && typeof opts.resolveSessionModelFn === "function") {
+  if (!activeModel && !activeProvider && sessionId && typeof opts.resolveSessionModelFn === "function") {
     try {
       const resolved = opts.resolveSessionModelFn(sessionId);
       if (resolved && typeof resolved === "object") {
@@ -287,8 +424,12 @@ async function handleQuotaHttpRequest(req, res, cfg, opts = {}) {
       }
     } catch {}
   }
-  const inferredFamily = requestedFamily || inferQuotaFamilyFromModel(activeModel, activeProvider);
-  const active = selectFamilyForQuota(summary, inferredFamily);
+  const hasExplicitSelection = Boolean(activeModel || activeProvider || requestedFamily === "untracked" || requestedFamily === "__untracked__");
+  const inferredFamily = (requestedFamily === "untracked" || requestedFamily === "__untracked__")
+    ? ""
+    : (requestedFamily || inferQuotaFamilyFromModel(activeModel, activeProvider));
+  const active = selectFamilyForQuota(summary, inferredFamily, { hasExplicitSelection });
+  const untracked = Boolean(hasExplicitSelection && !active);
 
   sendEffortJson(res, 200, {
     ok: true,
@@ -296,8 +437,11 @@ async function handleQuotaHttpRequest(req, res, cfg, opts = {}) {
     degraded: Boolean(summary.degraded),
     accountCount: summary.accountCount,
     omniPoolCount: summary.omniPoolCount ?? 0,
+    sessionId,
     activeFamily: active?.key || null,
+    activeProvider,
     activeModel,
+    untracked,
     primary: summary.primary,
     active,
     compactTag: summary.compactTag,
@@ -464,39 +608,11 @@ export function apply(ctx, entryConfig = {}) {
       : (canUseDefaultResumeQueue ? {} : { resumeQueuePath: null }))
   });
   const resolveSessionModelInfo = (sid) => {
-    if (!sid) return { provider: "", model: "" };
     try {
-      const agent = ctx.get?.("agents")?.get?.(sid) ?? ctx.agents?.get?.(sid);
-      const sess = ctx.get?.("sessions")?.get?.(sid) ?? ctx.sessions?.get?.(sid);
-      const rawCandidates = [
-        agent?.model,
-        agent?.session?.model,
-        agent?.session?.header?.model,
-        sess?.model,
-        sess?.header?.model,
-        sess?.lastModel
-      ];
-      let provider = String(
-        agent?.provider ?? agent?.session?.provider ?? sess?.provider ?? sess?.header?.provider ?? ""
-      ).trim();
-      let model = "";
-      for (const rawModel of rawCandidates) {
-        if (!rawModel) continue;
-        if (typeof rawModel === "string" && rawModel.trim()) {
-          model = rawModel.trim();
-          break;
-        }
-        if (typeof rawModel === "object") {
-          const id = String(rawModel.id ?? rawModel.model ?? rawModel.name ?? "").trim();
-          const prov = String(rawModel.provider ?? "").trim();
-          if (prov && !provider) provider = prov;
-          if (id) {
-            model = id;
-            break;
-          }
-        }
-      }
-      return { provider, model };
+      const agent = sid ? (ctx.get?.("agents")?.get?.(sid) ?? ctx.agents?.get?.(sid)) : null;
+      const sess = sid ? (ctx.get?.("sessions")?.get?.(sid) ?? ctx.sessions?.get?.(sid)) : null;
+      const defaultSelection = ctx.get?.("agentDefaultModel")?.currentSelection?.() ?? null;
+      return extractSessionModelInfo(agent, sess, defaultSelection);
     } catch {
       return { provider: "", model: "" };
     }
@@ -508,7 +624,9 @@ export function apply(ctx, entryConfig = {}) {
     readQuotaSummary: () => readQuotaSummary(),
     resolveActiveFamily: (sid) => {
       const info = resolveSessionModelInfo(sid);
-      return inferQuotaFamilyFromModel(info.model, info.provider);
+      const inferred = inferQuotaFamilyFromModel(info.model, info.provider);
+      if (!inferred && (info.model || info.provider)) return "__untracked__";
+      return inferred;
     },
     writeLog
   });
@@ -674,6 +792,27 @@ export function apply(ctx, entryConfig = {}) {
   const offOutsourcePreStep = installOutsourcePreStepHook(ctx, outsourceStore, writeLog, outsourceDirectQueue);
   const offOutsourceLlmStream = installOutsourceLlmStreamHook(ctx, outsourceStore, outsourceDirectQueue, { writeLog });
   const offManualEffortStream = installManualEffortLlmStreamHook(ctx, cfg, runtimeState, writeLog);
+  let nativeRefreshDebounce = null;
+  const scheduleNativeRefresh = () => {
+    if (nativeRefreshDebounce) clearTimeout(nativeRefreshDebounce);
+    nativeRefreshDebounce = setTimeout(() => {
+      nativeRefreshDebounce = null;
+      nativeBridge.notifyChange();
+    }, 120);
+    nativeRefreshDebounce.unref?.();
+  };
+  const offNativePreStep = typeof ctx.on === "function"
+    ? ctx.on("agent/pre-step", (_args, next) => {
+        scheduleNativeRefresh();
+        return typeof next === "function" ? next() : undefined;
+      }, { global: true })
+    : null;
+  const offNativeStream = typeof ctx.on === "function"
+    ? ctx.on("llm/stream", (_opts, next) => {
+        scheduleNativeRefresh();
+        return typeof next === "function" ? next() : undefined;
+      }, { global: true })
+    : null;
 
   const commandDisposers = [];
   let commandsSvc = null;
@@ -1065,6 +1204,9 @@ export function apply(ctx, entryConfig = {}) {
     try { nativeBridge.dispose(); } catch {}
     try { hostOps.dispose(); } catch {}
     try { offManualEffortStream?.(); } catch {}
+    try { offNativeStream?.(); } catch {}
+    try { offNativePreStep?.(); } catch {}
+    if (nativeRefreshDebounce) { clearTimeout(nativeRefreshDebounce); nativeRefreshDebounce = null; }
     try { offOutsourceLlmStream?.(); } catch {}
     try { offOutsourcePreStep?.(); } catch {}
     if (quotaDebounce) clearTimeout(quotaDebounce);

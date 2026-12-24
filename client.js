@@ -412,6 +412,20 @@ window.__ModuleLoader__.load({
   background: rgba(255, 69, 58, 0.08);
   color: #ef4444;
 }
+.dge-quota-btn.is-untracked {
+  color: var(--dsw-alias-text-tertiary, rgba(113, 113, 122, 0.85));
+  opacity: 0.9;
+}
+.dge-quota-untracked-tip {
+  margin-bottom: 8px;
+  padding: 6px 9px;
+  border-radius: 8px;
+  border: 1px dashed var(--dsw-alias-border-l1, rgba(127, 127, 127, 0.22));
+  background: var(--dsw-alias-bg-secondary, rgba(127, 127, 127, 0.06));
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--dsw-alias-text-secondary, inherit);
+}
 .dge-quota-pop {
   width: 318px;
 }
@@ -1226,6 +1240,7 @@ div:has(> [data-dge-hidden-command]) {
               ref: btnRef,
               type: "button",
               className: `dge-pill-btn${st.enabled ? " is-web-active" : ""}`,
+              "data-dge-web-pill": "1",
               title: st.enabled
                 ? `当前走 Gemini 网页免费池（${label}），不消耗反重力额度`
                 : "当前走反重力额度池，点击可切换至 Gemini 网页免费池",
@@ -1518,18 +1533,21 @@ div:has(> [data-dge-hidden-command]) {
         if (!open || !data?.available) return null;
 
         const rawFamilies = Array.isArray(data.families) ? data.families : [];
-        const activeKey = data.activeFamily || data.active?.key || "";
+        const isUntracked = Boolean(data.untracked);
+        const activeKey = isUntracked ? "" : (data.activeFamily || data.active?.key || "");
         const families = [...rawFamilies].sort((a, b) => {
           if (a.key === activeKey && b.key !== activeKey) return -1;
           if (b.key === activeKey && a.key !== activeKey) return 1;
           return 0;
         });
 
-        const active = data.active || families[0] || null;
+        const active = isUntracked ? null : (data.active || families[0] || null);
         const isLow = Boolean(
-          (typeof active?.fiveHour === "number" && active.fiveHour <= 20) ||
-            (typeof active?.weekly === "number" && active.weekly <= 20),
+          !isUntracked &&
+            ((typeof active?.fiveHour === "number" && active.fiveHour <= 20) ||
+              (typeof active?.weekly === "number" && active.weekly <= 20)),
         );
+        const displayModelLabel = data.displayModelLabel || data.activeModel || data.activeProvider || "当前模型";
 
         const renderBarRow = (key, label, percent, resetText, resetAt, windowMs) => {
           if (typeof percent !== "number" || !Number.isFinite(percent)) return null;
@@ -1637,8 +1655,14 @@ div:has(> [data-dge-hidden-command]) {
               renderRefreshIcon(h),
             ),
           ),
+          isUntracked &&
+            h(
+              "div",
+              { className: "dge-quota-untracked-tip" },
+              `当前模型：${displayModelLabel}（按量计费 / 无固定周池）`,
+            ),
           ...families.map((fam) => {
-            const isCur = fam.key === activeKey;
+            const isCur = Boolean(activeKey) && fam.key === activeKey;
             return h(
               "div",
               { key: fam.key, className: `dge-quota-fam${isCur ? " is-active" : ""}` },
@@ -1685,69 +1709,261 @@ div:has(> [data-dge-hidden-command]) {
         return createPortal && typeof document !== "undefined" && document.body ? createPortal(body, document.body) : body;
       }
 
-      function inferClientQuotaFamily(rawText) {
-        const s = String(rawText || "").trim().toLowerCase();
-        if (!s) return "";
-        if (/(local-free|本机免费|omlx|ollama|lmstudio)/.test(s)) return "local-free";
-        if (/(gemini-free|免费双子星|free-dock|web-gemini)/.test(s)) return "gemini-free";
-        if (/(00-omni-auto|omni-auto|智驭)/.test(s)) return "__omni_auto__";
-        if (/(claude|anthropic|sonnet|opus|haiku|fable)/.test(s)) return "anthropic";
-        if (/(^gpt|\bgpt[-_ ]|\/gpt|__gpt|openai|gpt-oss|codex|astra|sol|terra|luna|\bo1-|\bo3-|\bo4-)/.test(s)) return "openai";
-        if (/(gemini|google|antigravity|neon|carbon|helium|hydrogen|argon)/.test(s)) return "google";
+      const CLIENT_UNTRACKED_PROVIDER_RE = /(?:deepseek|openrouter|moonshot|kimi|zhipu|glm|minimax|qwen|dashscope|bailian|siliconflow|doubao|volcengine|ark|xai|grok|mistral|groq|together|fireworks|perplexity|bedrock|vertex|azure)/;
+
+      function inferClientQuotaFamily(modelId, providerId = "") {
+        let effectiveProvider = String(providerId || "").trim().toLowerCase();
+        let effectiveModel = String(modelId || "").trim().toLowerCase();
+
+        if (
+          (!effectiveProvider || effectiveProvider === "effort-direct" || effectiveProvider === "00-effort-direct") &&
+          effectiveModel.includes("__")
+        ) {
+          const sepIdx = effectiveModel.indexOf("__");
+          const maybeProv = effectiveModel.slice(0, sepIdx).trim();
+          const rest = effectiveModel.slice(sepIdx + 2).split("@@")[0].trim();
+          if (maybeProv) effectiveProvider = maybeProv;
+          if (rest) effectiveModel = rest;
+        }
+
+        const combined = `${effectiveProvider} ${effectiveModel}`.trim();
+        if (!combined) return "";
+        if (/(local-free|本机免费|omlx|ollama|lmstudio)/.test(combined)) return "local-free";
+        if (/(gemini-free|免费双子星|free-dock|web-gemini)/.test(combined)) return "gemini-free";
+        if (/(00-omni-auto|omni-auto|智驭)/.test(combined)) return "__omni_auto__";
+
+        if (effectiveProvider === "antigravity" || effectiveProvider === "agy") {
+          if (/(claude|anthropic|sonnet|opus|haiku|fable)/.test(effectiveModel)) return "agy-anthropic";
+          if (/(gpt-oss|openai|\bgpt[-_ ])/.test(effectiveModel)) return "openai";
+          return "google";
+        }
+        if (effectiveProvider === "anthropic" || effectiveProvider === "claude-code" || effectiveProvider === "claude") {
+          return "anthropic";
+        }
+        if (effectiveProvider === "codex" || effectiveProvider === "openai-codex" || effectiveProvider === "openai") {
+          return "openai";
+        }
+        if (CLIENT_UNTRACKED_PROVIDER_RE.test(effectiveProvider) || /deepseek/.test(effectiveModel)) {
+          return "";
+        }
+
+        if (/(claude|anthropic|sonnet|opus|haiku|fable)/.test(effectiveModel)) return "anthropic";
+        if (/(^gpt|\bgpt[-_ ]|\/gpt|__gpt|openai|gpt-oss|codex|astra|sol|terra|luna|\bo1-|\bo3-|\bo4-)/.test(effectiveModel)) return "openai";
+        if (/(gemini|google|antigravity|neon|carbon|helium|hydrogen|argon)/.test(effectiveModel)) return "google";
         return "";
       }
 
-      function detectComposerModelHint(props, btnEl) {
-        const directParts = [
-          props?.provider,
-          props?.model?.provider,
-          props?.model?.id,
-          props?.model?.name,
-          typeof props?.model === "string" ? props.model : "",
-          props?.selectedModel?.provider,
-          props?.selectedModel?.id,
-          props?.selectedModel?.name,
-          props?.session?.provider,
-          typeof props?.session?.model === "string" ? props.session.model : props?.session?.model?.id,
-        ].filter((v) => typeof v === "string" && v.trim());
-        for (const part of directParts) {
-          if (inferClientQuotaFamily(part)) return part.trim();
-        }
-        if (!btnEl || typeof btnEl.closest !== "function") return "";
-        const scope =
-          btnEl.closest("form") ||
-          btnEl.closest("[class*='composer'], [class*='Composer'], [class*='input-box'], [class*='chat-input']") ||
-          btnEl.parentElement?.parentElement ||
-          null;
-        if (!scope || typeof scope.querySelectorAll !== "function") return "";
-        const controls = scope.querySelectorAll("button, [role='combobox'], [role='button']");
-        for (const el of controls) {
-          if (!el || el === btnEl || el.getAttribute?.("data-dge-quota-badge") === "1") continue;
-          const label = `${el.getAttribute?.("aria-label") || ""} ${el.getAttribute?.("title") || ""} ${el.textContent || ""}`
-            .replace(/\s+/g, " ")
-            .trim();
-          if (!label || label.length > 140) continue;
-          if (inferClientQuotaFamily(label)) return label;
+      function lookupModelDisplayName(snap, provider, model) {
+        if (!snap || !Array.isArray(snap.groups)) return "";
+        for (const group of snap.groups) {
+          if (!group || !Array.isArray(group.models)) continue;
+          const groupProv = typeof group.id === "string" && group.id
+            ? group.id
+            : (typeof group.provider === "string" ? group.provider : (group.provider?.id || ""));
+          if (provider && groupProv && groupProv !== provider) continue;
+          for (const m of group.models) {
+            if (!m) continue;
+            const id = typeof m === "string" ? m : (m.id || m.model || "");
+            if (id === model) {
+              return String((typeof m === "object" ? (m.name || m.displayName || m.label) : "") || "").trim();
+            }
+          }
         }
         return "";
       }
 
-      function pickClientActiveFamily(data, modelHint) {
+      function readSelectionFromModelDirectory(store) {
+        if (!store || typeof store.getSnapshot !== "function") return null;
+        try {
+          const snap = store.getSnapshot();
+          const sel = snap?.pending || snap?.current || null;
+          if (!sel) return null;
+          const provider = String(sel.provider || sel.providerId || "").trim();
+          const model = String(sel.model || sel.modelId || sel.id || "").trim();
+          if (!provider && !model) return null;
+          const modelName = String(sel.modelName || sel.name || lookupModelDisplayName(snap, provider, model) || "").trim();
+          return { provider, model, modelName };
+        } catch {
+          return null;
+        }
+      }
+
+      function isSelfOrPopoverControl(el, btnEl) {
+        if (!el || el === btnEl) return true;
+        if (el.getAttribute?.("data-dge-quota-badge") === "1") return true;
+        if (el.getAttribute?.("data-dge-web-pill") === "1") return true;
+        const cls = typeof el.className === "string" ? el.className : String(el.getAttribute?.("class") || "");
+        if (/\b(?:dge-pill-btn|dol-pill-btn)\b/.test(cls)) return true;
+        if (typeof el.closest === "function" && el.closest(".dge-popover, .dol-pop, [role='menu'], [role='listbox'], [role='dialog']")) {
+          return true;
+        }
+        return false;
+      }
+
+      function findComposerDomScope(btnEl) {
+        if (!btnEl) return null;
+        if (typeof btnEl.closest === "function") {
+          const form = btnEl.closest("form");
+          if (form) return form;
+          const named = btnEl.closest("[class*='composer'], [class*='Composer'], [class*='input-box'], [class*='chat-input']");
+          if (named) return named;
+        }
+        let cur = btnEl.parentElement;
+        for (let i = 0; i < 6 && cur; i += 1) {
+          if (typeof cur.querySelector === "function" && cur.querySelector("[data-provider-id][data-model-id]")) {
+            return cur;
+          }
+          cur = cur.parentElement;
+        }
+        return btnEl.parentElement?.parentElement || null;
+      }
+
+      function detectComposerModelSelection(props, btnEl) {
+        // 1. 优先从 props 显式读取
+        const propProvider = String(
+          props?.provider ||
+            props?.model?.provider ||
+            props?.selectedModel?.provider ||
+            props?.session?.provider ||
+            "",
+        ).trim();
+        const propModel = String(
+          (typeof props?.model === "string" ? props.model : (props?.model?.id || props?.model?.model || "")) ||
+            props?.selectedModel?.id ||
+            (typeof props?.session?.model === "string" ? props.session.model : (props?.session?.model?.id || "")) ||
+            "",
+        ).trim();
+        const propName = String(
+          props?.model?.name || props?.selectedModel?.name || props?.session?.model?.name || "",
+        ).trim();
+        if (propProvider || propModel) {
+          return { provider: propProvider, model: propModel, modelName: propName };
+        }
+
+        // 2. 从 DOM 精确读取原生 [data-provider-id][data-model-id]（优先 trigger 按钮内部）
+        if (!btnEl) return null;
+        const scope = findComposerDomScope(btnEl);
+        if (scope && typeof scope.querySelectorAll === "function") {
+          const triggerNodes = scope.querySelectorAll(
+            "button [data-provider-id][data-model-id], [role='combobox'] [data-provider-id][data-model-id], [aria-haspopup='menu'] [data-provider-id][data-model-id]",
+          );
+          for (const node of triggerNodes) {
+            if (isSelfOrPopoverControl(node, btnEl)) continue;
+            const prov = String(node.getAttribute?.("data-provider-id") || "").trim();
+            const mod = String(node.getAttribute?.("data-model-id") || "").trim();
+            if (prov || mod) {
+              const name = String(node.textContent || "").replace(/\s+/g, " ").trim();
+              return { provider: prov, model: mod, modelName: name };
+            }
+          }
+          const anyNodes = scope.querySelectorAll("[data-provider-id][data-model-id]");
+          for (const node of anyNodes) {
+            if (isSelfOrPopoverControl(node, btnEl)) continue;
+            const prov = String(node.getAttribute?.("data-provider-id") || "").trim();
+            const mod = String(node.getAttribute?.("data-model-id") || "").trim();
+            if (prov || mod) {
+              const name = String(node.textContent || "").replace(/\s+/g, " ").trim();
+              return { provider: prov, model: mod, modelName: name };
+            }
+          }
+
+          // 3. 老宿主兜底按钮扫描（严格排除自家按钮与弹窗选项，优先 combobox / menu trigger）
+          const primaryControls = scope.querySelectorAll("button[aria-haspopup='menu'], [role='combobox']");
+          for (const el of primaryControls) {
+            if (isSelfOrPopoverControl(el, btnEl)) continue;
+            const label = `${el.getAttribute?.("aria-label") || ""} ${el.getAttribute?.("title") || ""} ${el.textContent || ""}`
+              .replace(/\s+/g, " ")
+              .trim();
+            if (!label || label.length > 140) continue;
+            if (inferClientQuotaFamily(label, "")) {
+              return { provider: "", model: label, modelName: label };
+            }
+          }
+          const fallbackControls = scope.querySelectorAll("button, [role='button']");
+          for (const el of fallbackControls) {
+            if (isSelfOrPopoverControl(el, btnEl)) continue;
+            const label = `${el.getAttribute?.("aria-label") || ""} ${el.getAttribute?.("title") || ""} ${el.textContent || ""}`
+              .replace(/\s+/g, " ")
+              .trim();
+            if (!label || label.length > 140) continue;
+            if (inferClientQuotaFamily(label, "")) {
+              return { provider: "", model: label, modelName: label };
+            }
+          }
+        }
+        return null;
+      }
+
+      function selectionsEqual(a, b) {
+        if (!a && !b) return true;
+        if (!a || !b) return false;
+        return a.provider === b.provider && a.model === b.model && a.modelName === b.modelName;
+      }
+
+      function pickClientActiveSelection(data, selection) {
         const families = Array.isArray(data?.families) ? data.families : [];
-        const fam = inferClientQuotaFamily(modelHint);
-        if (fam === "__omni_auto__") {
-          const paid = families.filter((f) => f && !/free|local/i.test(String(f.poolKey || f.key || "")));
-          const healthy = paid
-            .filter((f) => !f.inCooldown && !f.rateLimited && !f.weeklyExhausted)
-            .sort((a, b) => (b.effectiveWeekly ?? b.weekly ?? 0) - (a.effectiveWeekly ?? a.weekly ?? 0));
-          if (healthy.length > 0) return healthy[0];
-          if (paid.length > 0) return paid[0];
+        const hasSel = Boolean(selection && (selection.provider || selection.model));
+        if (hasSel) {
+          const fam = inferClientQuotaFamily(selection.model, selection.provider);
+          if (fam === "__omni_auto__") {
+            const paid = families.filter((f) => f && !/free|local/i.test(String(f.poolKey || f.key || "")));
+            const healthy = paid
+              .filter((f) => !f.inCooldown && !f.rateLimited && !f.weeklyExhausted)
+              .sort((a, b) => (b.effectiveWeekly ?? b.weekly ?? 0) - (a.effectiveWeekly ?? a.weekly ?? 0));
+            const hit = healthy[0] || paid[0] || null;
+            return { active: hit, untracked: !hit };
+          }
+          if (fam === "agy-anthropic") {
+            const hit =
+              families.find((f) => f && f.key === "agy-anthropic") ||
+              families.find((f) => f && f.key === "anthropic" && f.source === "agy") ||
+              families.find((f) => f && f.key === "anthropic") ||
+              null;
+            return { active: hit, untracked: !hit };
+          }
+          if (fam) {
+            const hit = families.find((f) => f && (f.key === fam || f.poolKey === fam || f.provider === fam));
+            if (hit) return { active: hit, untracked: false };
+            return { active: null, untracked: true };
+          }
+          // 明确选中了无周池/按量模型（如 DeepSeek 官方），绝不回退冒充反重力 Google
+          return { active: null, untracked: true };
         }
-        if (fam) {
-          const hit = families.find((f) => f && (f.key === fam || f.poolKey === fam || f.provider === fam));
-          if (hit) return hit;
+
+        if (data?.untracked) {
+          return { active: null, untracked: true };
         }
-        return data?.active || data?.primary || families[0] || null;
+        return { active: data?.active || data?.primary || families[0] || null, untracked: false };
+      }
+
+      function renderUntrackedRingSvg(h, size = 18) {
+        const trackColor = "rgba(127, 127, 127, 0.30)";
+        return h(
+          "svg",
+          {
+            width: size,
+            height: size,
+            viewBox: "0 0 20 20",
+            style: { flexShrink: 0, display: "block" },
+            "aria-hidden": "true",
+          },
+          h("circle", {
+            cx: 10,
+            cy: 10,
+            r: 7.6,
+            fill: "none",
+            stroke: trackColor,
+            strokeWidth: 2.15,
+          }),
+          h("circle", {
+            cx: 10,
+            cy: 10,
+            r: 4.15,
+            fill: "none",
+            stroke: trackColor,
+            strokeWidth: 1.95,
+          }),
+        );
       }
 
       function QuotaRingComposerBadge(props) {
@@ -1755,17 +1971,31 @@ div:has(> [data-dge-hidden-command]) {
         const [data, setData] = useState(null);
         const [loading, setLoading] = useState(false);
         const [open, setOpen] = useState(false);
-        const [modelHint, setModelHint] = useState(() => detectComposerModelHint(props, null));
+        const [modelSel, setModelSel] = useState(() => {
+          const store =
+            typeof props?.getModelDirectory === "function"
+              ? props.getModelDirectory()
+              : (typeof props?.getModelDirectoryForSession === "function" ? props.getModelDirectoryForSession(sessionId) : null);
+          return readSelectionFromModelDirectory(store) || detectComposerModelSelection(props, null);
+        });
         const btnRef = useRef(null);
         const mountedRef = useRef(true);
         const seqRef = useRef(0);
         const abortRef = useRef(null);
         const inFlightRef = useRef(null);
         const lastWakeAtRef = useRef(0);
-        const modelHintRef = useRef(modelHint);
-        modelHintRef.current = modelHint;
+        const modelSelRef = useRef(modelSel);
+        modelSelRef.current = modelSel;
+        const dirSelRef = useRef(null);
 
-        const fetchQuota = useCallback(async (forceRefresh = false, hintOverride = "") => {
+        const applySelection = useCallback((next) => {
+          if (!selectionsEqual(next, modelSelRef.current)) {
+            modelSelRef.current = next;
+            setModelSel(next);
+          }
+        }, []);
+
+        const fetchQuota = useCallback(async (forceRefresh = false, selOverride = null) => {
           if (!forceRefresh && inFlightRef.current) {
             return inFlightRef.current;
           }
@@ -1780,10 +2010,12 @@ div:has(> [data-dge-hidden-command]) {
             try {
               const params = new URLSearchParams();
               if (sessionId) params.set("sessionId", sessionId);
-              const hint = String(hintOverride || modelHintRef.current || "").trim();
-              const fam = inferClientQuotaFamily(hint);
+              const sel = selOverride || modelSelRef.current || null;
+              if (sel?.provider) params.set("provider", sel.provider.slice(0, 80));
+              if (sel?.model) params.set("model", sel.model.slice(0, 120));
+              const fam = sel ? inferClientQuotaFamily(sel.model, sel.provider) : "";
               if (fam && fam !== "__omni_auto__") params.set("family", fam);
-              else if (hint) params.set("model", hint.slice(0, 80));
+              else if (sel && (sel.provider || sel.model)) params.set("family", "untracked");
               if (forceRefresh) params.set("refresh", "1");
               const qs = params.toString();
               const init = {
@@ -1816,42 +2048,91 @@ div:has(> [data-dge-hidden-command]) {
         }, [sessionId]);
 
         useEffect(() => {
-          const next = detectComposerModelHint(props, btnRef.current);
-          if (next && next !== modelHintRef.current) {
-            setModelHint(next);
+          const getDir = props?.getModelDirectory;
+          const getDirForSession = props?.getModelDirectoryForSession;
+          const subscribeReady = props?.subscribeModelDirectoriesReady;
+          let offStore = null;
+          let offReady = null;
+          dirSelRef.current = null;
+          const resolveStore = () => {
+            if (typeof getDir === "function") return getDir();
+            if (typeof getDirForSession === "function") return getDirForSession(sessionId);
+            return null;
+          };
+          const bindStore = () => {
+            if (typeof offStore === "function") {
+              try { offStore(); } catch {}
+              offStore = null;
+            }
+            const store = resolveStore();
+            if (!store) return false;
+            const syncFromStore = () => {
+              if (!mountedRef.current) return;
+              const sel = readSelectionFromModelDirectory(store);
+              dirSelRef.current = sel;
+              if (sel) applySelection(sel);
+            };
+            const initialSel = readSelectionFromModelDirectory(store);
+            dirSelRef.current = initialSel;
+            if (initialSel) applySelection(initialSel);
+            else applySelection(detectComposerModelSelection(props, btnRef.current));
+            if (typeof store.subscribe === "function") {
+              try {
+                const unsub = store.subscribe(syncFromStore);
+                offStore = typeof unsub === "function" ? unsub : (typeof unsub?.dispose === "function" ? () => unsub.dispose() : null);
+              } catch {}
+            }
+            return true;
+          };
+          if (!bindStore()) {
+            applySelection(detectComposerModelSelection(props, btnRef.current));
+            if (typeof subscribeReady === "function") {
+              offReady = subscribeReady(() => {
+                if (mountedRef.current) bindStore();
+              });
+            }
           }
-        }, [props?.model, props?.provider, props?.selectedModel, props?.session?.model]);
+          return () => {
+            if (typeof offStore === "function") { try { offStore(); } catch {} }
+            if (typeof offReady === "function") { try { offReady(); } catch {} }
+          };
+        }, [sessionId, props?.getModelDirectory, props?.getModelDirectoryForSession, props?.subscribeModelDirectoriesReady, applySelection]);
+
+        useEffect(() => {
+          if (dirSelRef.current) return;
+          const next = detectComposerModelSelection(props, btnRef.current);
+          if (next) applySelection(next);
+        }, [props?.model, props?.provider, props?.selectedModel, props?.session?.model, applySelection]);
 
         useEffect(() => {
           if (typeof MutationObserver !== "function" || !btnRef.current) return;
-          const scope =
-            btnRef.current.closest?.("form") ||
-            btnRef.current.closest?.("[class*='composer'], [class*='Composer'], [class*='input-box'], [class*='chat-input']") ||
-            btnRef.current.parentElement?.parentElement ||
-            null;
+          const scope = findComposerDomScope(btnRef.current);
           if (!scope) return;
           let debounceTimer = null;
-          const syncHintFromDom = () => {
-            if (!mountedRef.current) return;
-            const next = detectComposerModelHint(props, btnRef.current);
-            if (next && next !== modelHintRef.current) {
-              modelHintRef.current = next;
-              setModelHint(next);
-            }
+          const syncSelectionFromDom = () => {
+            if (!mountedRef.current || dirSelRef.current) return;
+            const next = detectComposerModelSelection(props, btnRef.current);
+            if (next) applySelection(next);
           };
-          syncHintFromDom();
+          syncSelectionFromDom();
           const observer = new MutationObserver(() => {
             if (debounceTimer) window.clearTimeout(debounceTimer);
-            debounceTimer = window.setTimeout(syncHintFromDom, 120);
+            debounceTimer = window.setTimeout(syncSelectionFromDom, 120);
           });
           try {
-            observer.observe(scope, { subtree: true, childList: true, characterData: true });
+            observer.observe(scope, {
+              subtree: true,
+              childList: true,
+              characterData: true,
+              attributes: true,
+              attributeFilter: ["data-provider-id", "data-model-id", "aria-label", "title"],
+            });
           } catch {}
           return () => {
             if (debounceTimer) window.clearTimeout(debounceTimer);
             try { observer.disconnect(); } catch {}
           };
-        }, [sessionId]);
+        }, [sessionId, applySelection]);
 
         useEffect(() => {
           mountedRef.current = true;
@@ -1869,9 +2150,21 @@ div:has(> [data-dge-hidden-command]) {
           const onSync = (ev) => {
             if (!mountedRef.current) return;
             const detail = ev?.detail;
-            if (detail && detail.ok) {
-              setData(detail);
-            }
+            if (!detail || !detail.ok) return;
+            setData((prev) => {
+              if (!prev || detail.sessionId === sessionId) return detail;
+              return {
+                ...prev,
+                available: detail.available,
+                degraded: detail.degraded,
+                accountCount: detail.accountCount,
+                omniPoolCount: detail.omniPoolCount,
+                primary: detail.primary,
+                compactTag: detail.compactTag,
+                families: detail.families,
+                updatedAt: detail.updatedAt,
+              };
+            });
           };
           const timer = window.setInterval(() => {
             if (mountedRef.current && isPageVisible()) {
@@ -1894,10 +2187,48 @@ div:has(> [data-dge-hidden-command]) {
               document.removeEventListener("visibilitychange", onVisibility);
             }
           };
-        }, [fetchQuota]);
+        }, [fetchQuota, sessionId]);
 
-        const active = pickClientActiveFamily(data, modelHint);
-        if (!data?.available || !active) return null;
+        const { active, untracked } = pickClientActiveSelection(data, modelSel);
+        if (!data?.available) return null;
+
+        const displayModelLabel = modelSel?.modelName || modelSel?.model || data?.activeModel || modelSel?.provider || data?.activeProvider || "当前模型";
+
+        if (untracked || !active) {
+          const tip = `当前模型 ${displayModelLabel}（未接入周额池）· 点击查看在线 AI 全池余量`;
+          return h(
+            React.Fragment,
+            null,
+            h(
+              "button",
+              {
+                ref: btnRef,
+                type: "button",
+                className: "dge-quota-btn is-untracked",
+                "data-dge-quota-badge": "1",
+                "data-dge-quota-family": "untracked",
+                "data-metric-kind": "quota",
+                title: tip,
+                "aria-label": tip,
+                onClick: () => {
+                  const next = !open;
+                  setOpen(next);
+                  if (next) fetchQuota(true);
+                },
+              },
+              renderUntrackedRingSvg(h, 18),
+              h("span", null, "按量"),
+            ),
+            h(QuotaDetailPopover, {
+              open,
+              anchorRef: btnRef,
+              data: { ...data, active: null, activeFamily: null, untracked: true, displayModelLabel },
+              loading,
+              onClose: () => setOpen(false),
+              onRefresh: () => fetchQuota(true),
+            }),
+          );
+        }
 
         const has5h = typeof active.fiveHour === "number" && Number.isFinite(active.fiveHour);
         const hasWk = typeof active.weekly === "number" && Number.isFinite(active.weekly);
@@ -1954,7 +2285,7 @@ div:has(> [data-dge-hidden-command]) {
           h(QuotaDetailPopover, {
             open,
             anchorRef: btnRef,
-            data: active && active !== data?.active ? { ...data, active, activeFamily: active.key } : data,
+            data: active && active !== data?.active ? { ...data, active, activeFamily: active.key, untracked: false, displayModelLabel } : { ...data, untracked: false, displayModelLabel },
             loading,
             onClose: () => setOpen(false),
             onRefresh: () => fetchQuota(true),
@@ -2239,6 +2570,54 @@ div:has(> [data-dge-hidden-command]) {
           });
         }
 
+        let modelDirectoriesSvc = null;
+        try {
+          modelDirectoriesSvc = ctx?.get?.("modelDirectories") ?? ctx?.modelDirectories ?? null;
+        } catch {}
+        const mdListeners = new Set();
+        const notifyMdListeners = () => {
+          for (const fn of [...mdListeners]) {
+            try { fn(); } catch {}
+          }
+        };
+        if (typeof ctx?.inject === "function") {
+          try {
+            const offMdInject = ctx.inject(["modelDirectories"], (scope) => {
+              const svc = scope?.get?.("modelDirectories") ?? scope?.modelDirectories ?? null;
+              if (svc) {
+                modelDirectoriesSvc = svc;
+                notifyMdListeners();
+              }
+              const cleanupSvc = () => {
+                if (modelDirectoriesSvc === svc) {
+                  modelDirectoriesSvc = null;
+                  notifyMdListeners();
+                }
+              };
+              if (typeof scope?.effect === "function") {
+                scope.effect(() => cleanupSvc);
+              } else {
+                return cleanupSvc;
+              }
+            });
+            pushDisposer(disposers, offMdInject);
+          } catch {}
+        }
+        const getModelDirectoryForSession = (sid) => {
+          try {
+            const md = modelDirectoriesSvc || ctx?.get?.("modelDirectories") || ctx?.modelDirectories || null;
+            if (md && typeof md.directoryFor === "function" && sid) {
+              return md.directoryFor(sid)?.store || null;
+            }
+          } catch {}
+          return null;
+        };
+        const subscribeModelDirectoriesReady = (fn) => {
+          mdListeners.add(fn);
+          return () => mdListeners.delete(fn);
+        };
+        disposers.push(() => mdListeners.clear());
+
         if (comps && ctx?.slots && typeof ctx.slots.inject === "function" && typeof ctx.slots.register === "function") {
           try {
             const offQuota = ctx.slots.inject("conversation.input.right", () =>
@@ -2247,6 +2626,11 @@ div:has(> [data-dge-hidden-command]) {
                   name: "conversation.input.right",
                   id: "dge-quota-ring-badge",
                   order: 36,
+                  inject: (sessionId) => ({
+                    sessionId,
+                    getModelDirectoryForSession,
+                    subscribeModelDirectoriesReady,
+                  }),
                 },
                 comps.QuotaRingComposerBadge,
               ),
@@ -2263,6 +2647,7 @@ div:has(> [data-dge-hidden-command]) {
                   name: "conversation.input.right",
                   id: "dge-web-gemini-pill",
                   order: 40,
+                  inject: (sessionId) => ({ sessionId }),
                 },
                 comps.WebGeminiComposerPill,
               ),
@@ -2279,6 +2664,7 @@ div:has(> [data-dge-hidden-command]) {
                   name: "conversation.input.model.options",
                   id: "dge-web-gemini-option",
                   order: 90,
+                  inject: (sessionId) => ({ sessionId }),
                 },
                 comps.WebGeminiModelOption,
               ),
