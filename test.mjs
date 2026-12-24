@@ -4538,8 +4538,12 @@ test("client.js shouldHideMachineCommand 精准过滤机器回调并保留人类
   assert.equal(fn({ name: "dsh-host", args: " probe", outcome: { kind: "success", text: '{"ok":true}' } }, now), true);
   assert.equal(fn({ name: "dsh-host", args: " status", outcome: { kind: "success", text: "屏幕状态：亮屏" } }, now), false);
 
-  // 3. freefall-screen 永远隐藏
+  // 3. freefall-screen / lan-direct / phone-bridge 永远隐藏（含运行中与 peer-disconnected 失败）
   assert.equal(fn({ name: "freefall-screen", args: '{"action":"status"}', outcome: { kind: "success", text: '{"ok":true}' } }, now), true);
+  assert.equal(fn({ name: "lan-direct", args: " ticket", outcome: { kind: "success", text: '{"ok":true,"lanUrls":["http://192.168.0.210:48791"],"rpcReady":true}' } }, now), true);
+  assert.equal(fn({ name: "lan-direct", args: " ticket", outcome: null }, now), true);
+  assert.equal(fn({ name: "phone-bridge", args: '{"action":"poll"}', outcome: { kind: "success", text: '{"ok":true,"command":null}' } }, now), true);
+  assert.equal(fn({ name: "phone-bridge", args: '{"action":"poll"}', outcome: { kind: "error", text: "peer-disconnected" } }, now), true);
 
   // 4. quota --silent 或历史旧记录隐藏，刚手动敲的保留
   assert.equal(fn({ name: "quota", args: " --silent", time: now - 1000, outcome: { kind: "success", text: "### 在线 AI 全池实时额度" } }, now), true);

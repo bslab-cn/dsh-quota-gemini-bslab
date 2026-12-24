@@ -2012,13 +2012,13 @@ div:has(> [data-dge-hidden-command]) {
       };
     }
 
-    const MACHINE_COMMAND_KEYS = ["dsh-host", "autopin", "freefall-screen", "quota"];
+    const MACHINE_COMMAND_KEYS = ["dsh-host", "autopin", "freefall-screen", "lan-direct", "phone-bridge", "quota"];
     const QUOTA_EPHEMERAL_VISIBLE_MS = 60 * 1000;
 
     function looksLikeMachineJson(text) {
       const s = String(text || "").trim();
       if (!s.startsWith("{") || !s.endsWith("}")) return false;
-      return /"(?:ok|urls|sessionId|unpinned|error|target|frame|seq)"\s*:/.test(s);
+      return /"(?:ok|urls|lanUrls|sessionId|unpinned|error|target|frame|seq|command|rpcReady)"\s*:/.test(s);
     }
 
     function shouldHideMachineCommand(node, nowMs = Date.now()) {
@@ -2027,7 +2027,7 @@ div:has(> [data-dge-hidden-command]) {
       const args = String(node.args || "").trim().toLowerCase();
       const text = typeof node.outcome?.text === "string" ? node.outcome.text : "";
 
-      if (cmd === "freefall-screen") return true;
+      if (cmd === "freefall-screen" || cmd === "lan-direct" || cmd === "phone-bridge") return true;
 
       if (cmd === "autopin") {
         if (/^(?:viewed|clear)(?:\s|$)/.test(args)) return true;
