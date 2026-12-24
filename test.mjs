@@ -4550,6 +4550,115 @@ test("client.js shouldHideMachineCommand 精准过滤机器回调并保留人类
   assert.equal(fn({ name: "compact", args: "", outcome: { kind: "success", text: "已压缩" } }, now), false);
 });
 
+test("apply 与 client.js 兼容严格 Cordis 隔离代理（访问 ctx.root 抛错时不崩溃并正常交接）", () => {
+  const cordisRootSym = Symbol.for("cordis.root");
+  const sharedRoot = {};
+  const registered = new Map();
+  const makeStrictCordisCtx = () => {
+    const cleanups = [];
+    const target = {
+      [cordisRootSym]: sharedRoot,
+      llm: {
+        listProviders: () => [],
+        listModels: async () => [],
+        registerAdapter: () => () => {},
+      },
+      commands: {
+        register(def) {
+          registered.set(def.name, def);
+          return () => {
+            if (registered.get(def.name) === def) registered.delete(def.name);
+          };
+        },
+        list: () => [],
+      },
+      effect(fn) {
+        const stop = fn();
+        if (typeof stop === "function") cleanups.push(stop);
+      },
+      on: () => () => {},
+      inject: () => {},
+      get: (key) => (key === "commands" ? target.commands : undefined),
+    };
+    const proxy = new Proxy(target, {
+      get(obj, prop, receiver) {
+        if (prop === "root") {
+          throw new Error('cannot get property "root" without inject');
+        }
+        return Reflect.get(obj, prop, receiver);
+      },
+    });
+    return {
+      proxy,
+      disposeAll() {
+        for (const stop of cleanups.splice(0)) stop();
+      },
+    };
+  };
+
+  const first = makeStrictCordisCtx();
+  const second = makeStrictCordisCtx();
+  try {
+    apply(first.proxy, { enabled: true, registerDirectProvider: false, showQuotaInGroupName: false, resumeQueuePath: null });
+    assert.ok(registered.has("dsh-host"), "首个实例应成功注册 /dsh-host");
+    assert.ok(registered.has("quota"), "首个实例应成功注册 /quota");
+    assert.ok(registered.has("freefall-screen"), "首个实例应成功注册 /freefall-screen");
+    const firstHostCmd = registered.get("dsh-host");
+
+    apply(second.proxy, { enabled: true, registerDirectProvider: false, showQuotaInGroupName: false, resumeQueuePath: null });
+    assert.ok(registered.has("dsh-host"), "第二个实例应接管 /dsh-host");
+    assert.notEqual(registered.get("dsh-host"), firstHostCmd, "接管后命令句柄应切换到新实例");
+
+    second.disposeAll();
+    assert.ok(registered.has("dsh-host"), "新实例卸载后旧实例应通过 cordis.root 自动恢复接管");
+  } finally {
+    second.disposeAll();
+    first.disposeAll();
+    first.disposeAll();
+  }
+
+  // 同源校验 client.js 在无 window/document 的严格代理环境下也不因 ctx.root 抛错
+  const src = fs.readFileSync(new URL("./client.js", import.meta.url), "utf8");
+  let loaded = null;
+  const fakeWindow = {
+    __ModuleLoader__: {
+      load(def) {
+        loaded = def.factory(() => ({}));
+      },
+    },
+  };
+  new Function("window", src)(fakeWindow);
+  assert.ok(loaded && typeof loaded.apply === "function");
+  const clientCleanups = [];
+  const clientProxy = new Proxy(
+    {
+      [cordisRootSym]: {},
+      inject: () => {},
+      effect(fn) {
+        const stop = fn();
+        if (typeof stop === "function") clientCleanups.push(stop);
+      },
+    },
+    {
+      get(obj, prop, receiver) {
+        if (prop === "root") throw new Error('cannot get property "root" without inject');
+        return Reflect.get(obj, prop, receiver);
+      },
+    },
+  );
+  const origWindow = globalThis.window;
+  const origDocument = globalThis.document;
+  try {
+    delete globalThis.window;
+    delete globalThis.document;
+    assert.doesNotThrow(() => loaded.apply(clientProxy));
+  } finally {
+    while (clientCleanups.length > 0) clientCleanups.pop()();
+    if (origWindow !== undefined) globalThis.window = origWindow;
+    if (origDocument !== undefined) globalThis.document = origDocument;
+  }
+});
+
 
 
 

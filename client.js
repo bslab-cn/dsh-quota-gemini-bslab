@@ -2053,11 +2053,31 @@ div:has(> [data-dge-hidden-command]) {
       return false;
     }
 
+    function resolveClientOwnerRoot(ctx) {
+      if (typeof window !== "undefined") return window;
+      if (typeof document !== "undefined") return document;
+      if (!ctx || (typeof ctx !== "object" && typeof ctx !== "function")) return ctx;
+      try {
+        const cordisRoot = ctx[Symbol.for("cordis.root")];
+        if (cordisRoot && (typeof cordisRoot === "object" || typeof cordisRoot === "function")) {
+          return cordisRoot;
+        }
+      } catch {}
+      try {
+        const legacyRoot = ctx.root;
+        if (legacyRoot && (typeof legacyRoot === "object" || typeof legacyRoot === "function")) {
+          return legacyRoot;
+        }
+      } catch {}
+      return ctx;
+    }
+
     function apply(ctx) {
       const leaseKey = Symbol.for("dsh.go.effort.client-owner");
-      const root = typeof window !== "undefined" ? window : (typeof document !== "undefined" ? document : (ctx?.root && typeof ctx.root === "object" ? ctx.root : ctx));
+      const root = resolveClientOwnerRoot(ctx);
+      const canTrackRoot = Boolean(root && (typeof root === "object" || typeof root === "function"));
       const owners = globalThis[leaseKey] instanceof WeakMap ? globalThis[leaseKey] : (globalThis[leaseKey] = new WeakMap());
-      const state = owners.get(root) || { active: null, candidates: [] };
+      const state = (canTrackRoot ? owners.get(root) : null) || { active: null, candidates: [] };
       const previous = state.active;
       const lease = { stop: null, retired: false, recreate: () => apply(ctx) };
       lease.suspend = () => { try { lease.stop?.(); } catch {} };
@@ -2071,9 +2091,9 @@ div:has(> [data-dge-hidden-command]) {
           const next = [...state.candidates].reverse().find((item) => !item.retired);
           if (next) { try { next.recreate(); } catch {} }
         }
-        if (!state.active && state.candidates.length === 0) owners.delete(root);
+        if (canTrackRoot && !state.active && state.candidates.length === 0) owners.delete(root);
       };
-      if (root && typeof root === "object") { state.candidates.push(lease); state.active = lease; owners.set(root, state); }
+      if (canTrackRoot) { state.candidates.push(lease); state.active = lease; owners.set(root, state); }
       previous?.suspend?.();
       const install = () => {
         ensureStyle();

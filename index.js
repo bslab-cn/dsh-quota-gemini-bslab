@@ -379,6 +379,23 @@ function normalizeConfig(raw = {}) {
   };
 }
 
+function resolveLifecycleRoot(ctx) {
+  if (!ctx || (typeof ctx !== "object" && typeof ctx !== "function")) return ctx;
+  try {
+    const cordisRoot = ctx[Symbol.for("cordis.root")];
+    if (cordisRoot && (typeof cordisRoot === "object" || typeof cordisRoot === "function")) {
+      return cordisRoot;
+    }
+  } catch {}
+  try {
+    const legacyRoot = ctx.root;
+    if (legacyRoot && (typeof legacyRoot === "object" || typeof legacyRoot === "function")) {
+      return legacyRoot;
+    }
+  } catch {}
+  return ctx;
+}
+
 export function apply(ctx, entryConfig = {}) {
   const cfg = normalizeConfig(entryConfig);
   if (!cfg.enabled) {
@@ -386,9 +403,10 @@ export function apply(ctx, entryConfig = {}) {
     return;
   }
   const lifecycleKey = Symbol.for("dsh.go.effort.runtime-owner");
-  const lifecycleRoot = ctx?.root && typeof ctx.root === "object" ? ctx.root : ctx;
+  const lifecycleRoot = resolveLifecycleRoot(ctx);
+  const canTrackLifecycle = Boolean(lifecycleRoot && (typeof lifecycleRoot === "object" || typeof lifecycleRoot === "function"));
   const lifecycleOwners = globalThis[lifecycleKey] instanceof WeakMap ? globalThis[lifecycleKey] : (globalThis[lifecycleKey] = new WeakMap());
-  const lifecycleState = lifecycleOwners.get(lifecycleRoot) || { active: null, candidates: [] };
+  const lifecycleState = (canTrackLifecycle ? lifecycleOwners.get(lifecycleRoot) : null) || { active: null, candidates: [] };
   const previousLease = lifecycleState.active;
   const lifecycleLease = { stop: null, retired: false, routeDisposers: [], recreate: () => apply(ctx, entryConfig) };
   lifecycleLease.suspend = () => { try { lifecycleLease.stop?.(); } catch {} };
@@ -402,9 +420,9 @@ export function apply(ctx, entryConfig = {}) {
       const next = [...lifecycleState.candidates].reverse().find((item) => !item.retired);
       if (next) { try { next.recreate(); } catch {} }
     }
-    if (!lifecycleState.active && lifecycleState.candidates.length === 0) lifecycleOwners.delete(lifecycleRoot);
+    if (canTrackLifecycle && !lifecycleState.active && lifecycleState.candidates.length === 0) lifecycleOwners.delete(lifecycleRoot);
   };
-  if (lifecycleRoot && typeof lifecycleRoot === "object") {
+  if (canTrackLifecycle) {
     lifecycleState.candidates.push(lifecycleLease);
     lifecycleState.active = lifecycleLease;
     lifecycleOwners.set(lifecycleRoot, lifecycleState);
