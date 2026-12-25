@@ -2,7 +2,7 @@
 
 > [简体中文](./README.md) | **English** | Website: [bslab.cn](https://bslab.cn)
 >
-> **v0.13.4 Highlights**: Reactive model-switch tracking for both desktop dual-ring badge and DSH Go mobile via native `modelDirectories` and session events, separate quota pools for Antigravity Claude vs standalone Claude subscriptions, and a neutral pay-as-you-go indicator for untracked models like DeepSeek.
+> **v0.13.5 Highlights**: Fixes delayed `MutationObserver` attachment after async quota badge mount and eliminates stale `props` closures via `propsRef`; caches `Info.plist` version reads by `mtime`, converts clipboard helpers to async execution, and throttles global stream refresh hooks with clean unload disposal.
 
 > [!NOTE]
 > **Optional Companion Tool**:
