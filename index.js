@@ -65,6 +65,9 @@ export {
   HOST_RELOAD_STREAM_PATH,
   createHostOpsController,
   isAllowedOrigin,
+  isTestRuntimeEnv,
+  createDefaultRuntimeLogger,
+  createLeadingCooldownThrottle,
   installManualEffortLlmStreamHook,
   inferQuotaFamilyFromModel,
   selectFamilyForQuota,
@@ -165,7 +168,77 @@ const PLUGIN_VERSION = (() => {
   }
 })();
 const RUNTIME_LOG_PATH = path.join(__dirname, "runtime.log");
-const writeLog = createRotatingLogger(RUNTIME_LOG_PATH);
+
+function isTestRuntimeEnv(env = process.env, execArgv = process.execArgv) {
+  return (
+    Array.isArray(execArgv) && execArgv.includes("--test")
+  ) || env?.NODE_ENV === "test" || Boolean(env?.NODE_TEST_CONTEXT);
+}
+
+function createDefaultRuntimeLogger({
+  logPath = RUNTIME_LOG_PATH,
+  env = process.env,
+  execArgv = process.execArgv
+} = {}) {
+  const explicitLogPath = typeof env?.DSH_GO_EFFORT_LOG_PATH === "string" && env.DSH_GO_EFFORT_LOG_PATH.trim()
+    ? path.resolve(env.DSH_GO_EFFORT_LOG_PATH.trim())
+    : "";
+  if (explicitLogPath) {
+    return createRotatingLogger(explicitLogPath);
+  }
+  if (isTestRuntimeEnv(env, execArgv)) {
+    const noop = () => {};
+    noop.rotateNow = () => {};
+    noop.logPath = logPath;
+    noop.maxBytes = 0;
+    noop.disabled = true;
+    return noop;
+  }
+  return createRotatingLogger(logPath);
+}
+
+function createLeadingCooldownThrottle(fn, cooldownMs = 1000) {
+  let timer = null;
+  let pending = false;
+  let disposed = false;
+
+  const cancel = () => {
+    disposed = true;
+    pending = false;
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  };
+
+  const trigger = () => {
+    if (disposed) return;
+    if (timer) {
+      pending = true;
+      return;
+    }
+    fn();
+    timer = setTimeout(() => {
+      timer = null;
+      if (disposed) {
+        pending = false;
+        return;
+      }
+      if (pending) {
+        pending = false;
+        trigger();
+      }
+    }, cooldownMs);
+    timer.unref?.();
+  };
+
+  trigger.cancel = cancel;
+  trigger.isCooling = () => Boolean(timer);
+  return trigger;
+}
+
+const writeLog = createDefaultRuntimeLogger();
+const NATIVE_REFRESH_COOLDOWN_MS = 1000;
 
 const DEFAULT_PROVIDER_ID = "effort-direct";
 const DEFAULT_PROVIDER_NAME = "思考强度直选";
@@ -575,12 +648,19 @@ export function apply(ctx, entryConfig = {}) {
 
   const llm = ctx.llm;
   const llmAdapterLoaded = isLlmAdapterLoaded();
-  const llmKeys = llm ? Object.getOwnPropertyNames(Object.getPrototypeOf(llm)).concat(Object.keys(llm)) : [];
+  const llmKeys = llm ? [...new Set(Object.getOwnPropertyNames(Object.getPrototypeOf(llm)).concat(Object.keys(llm)))] : [];
   writeLog("apply started", {
     llmAdapterLoaded,
     providerId: cfg.providerId,
     sourceProviders: cfg.sourceProviders,
-    llmMethods: [...new Set(llmKeys)].slice(0, 30)
+    llmMethodCount: llmKeys.length,
+    llmCapabilities: {
+      registerAdapter: typeof llm?.registerAdapter === "function",
+      listModels: typeof llm?.listModels === "function",
+      listProviders: typeof llm?.listProviders === "function",
+      resolveModelInfo: typeof llm?.resolveModelInfo === "function",
+      stream: typeof llm?.stream === "function"
+    }
   });
 
   const quotaBus = createQuotaStateBus();
@@ -719,12 +799,14 @@ export function apply(ctx, entryConfig = {}) {
   }
 
   // Watch pool.json and omni-link quotas.json for real quota percentage / coarse bucket / cooldown changes.
+  let runtimeDisposed = false;
   const quotaWatchers = [];
   let quotaPollTimer = null;
   let quotaDebounce = null;
   if (cfg.showQuotaInGroupName && cfg.agyPoolPath) {
     let lastRefreshKey = readQuotaSummary()?.refreshKey ?? "";
     const checkQuotaChanged = (forceRefresh = false) => {
+      if (runtimeDisposed) return;
       const summary = readQuotaSummary(Date.now(), { forceRefresh });
       const nextKey = summary?.refreshKey ?? "";
       if (nextKey === lastRefreshKey) return;
@@ -752,12 +834,15 @@ export function apply(ctx, entryConfig = {}) {
       nativeBridge.notifyChange();
     };
     const scheduleCheck = () => {
+      if (runtimeDisposed) return;
       if (quotaDebounce) clearTimeout(quotaDebounce);
       quotaDebounce = setTimeout(() => {
         quotaDebounce = null;
+        if (runtimeDisposed) return;
         quotaBus.invalidate();
         checkQuotaChanged(true);
       }, 600);
+      quotaDebounce.unref?.();
     };
     const watchTargetFile = (filePath) => {
       if (!filePath) return;
@@ -792,15 +877,10 @@ export function apply(ctx, entryConfig = {}) {
   const offOutsourcePreStep = installOutsourcePreStepHook(ctx, outsourceStore, writeLog, outsourceDirectQueue);
   const offOutsourceLlmStream = installOutsourceLlmStreamHook(ctx, outsourceStore, outsourceDirectQueue, { writeLog });
   const offManualEffortStream = installManualEffortLlmStreamHook(ctx, cfg, runtimeState, writeLog);
-  let nativeRefreshDebounce = null;
-  const scheduleNativeRefresh = () => {
-    if (nativeRefreshDebounce) clearTimeout(nativeRefreshDebounce);
-    nativeRefreshDebounce = setTimeout(() => {
-      nativeRefreshDebounce = null;
-      nativeBridge.notifyChange();
-    }, 120);
-    nativeRefreshDebounce.unref?.();
-  };
+  const scheduleNativeRefresh = createLeadingCooldownThrottle(() => {
+    if (runtimeDisposed) return;
+    nativeBridge.notifyChange();
+  }, NATIVE_REFRESH_COOLDOWN_MS);
   const offNativePreStep = typeof ctx.on === "function"
     ? ctx.on("agent/pre-step", (_args, next) => {
         scheduleNativeRefresh();
@@ -1196,27 +1276,33 @@ export function apply(ctx, entryConfig = {}) {
     });
   }
 
-  let runtimeDisposed = false;
+  const callSafeDisposer = (disposer) => {
+    if (!disposer) return;
+    try {
+      if (typeof disposer === "function") disposer();
+      else if (typeof disposer?.dispose === "function") disposer.dispose();
+    } catch {}
+  };
   const disposeRuntime = () => {
     if (runtimeDisposed) return;
     runtimeDisposed = true;
-    for (const cleanup of lifecycleLease.routeDisposers.splice(0)) { try { cleanup(); } catch {} }
-    try { nativeBridge.dispose(); } catch {}
-    try { hostOps.dispose(); } catch {}
-    try { offManualEffortStream?.(); } catch {}
-    try { offNativeStream?.(); } catch {}
-    try { offNativePreStep?.(); } catch {}
-    if (nativeRefreshDebounce) { clearTimeout(nativeRefreshDebounce); nativeRefreshDebounce = null; }
-    try { offOutsourceLlmStream?.(); } catch {}
-    try { offOutsourcePreStep?.(); } catch {}
-    if (quotaDebounce) clearTimeout(quotaDebounce);
-    if (quotaPollTimer) clearInterval(quotaPollTimer);
-    for (const w of quotaWatchers) {
+    for (const cleanup of lifecycleLease.routeDisposers.splice(0)) { callSafeDisposer(cleanup); }
+    scheduleNativeRefresh.cancel();
+    if (quotaDebounce) { clearTimeout(quotaDebounce); quotaDebounce = null; }
+    if (quotaPollTimer) { clearInterval(quotaPollTimer); quotaPollTimer = null; }
+    for (const w of quotaWatchers.splice(0)) {
       try { w?.close?.(); } catch {}
     }
-    for (const off of commandDisposers) {
-      try { off(); } catch {}
+    callSafeDisposer(offManualEffortStream);
+    callSafeDisposer(offNativeStream);
+    callSafeDisposer(offNativePreStep);
+    callSafeDisposer(offOutsourceLlmStream);
+    callSafeDisposer(offOutsourcePreStep);
+    for (const off of commandDisposers.splice(0)) {
+      callSafeDisposer(off);
     }
+    try { nativeBridge.dispose(); } catch {}
+    try { hostOps.dispose(); } catch {}
     try {
       if (typeof handle === "function") handle();
       else if (typeof handle?.dispose === "function") handle.dispose();

@@ -138,25 +138,87 @@ export function extractVersionFromFilename(fileName) {
   return m ? m[1] : null;
 }
 
-export function readInstalledAppInfo(appPath = DEFAULT_APP_PATH) {
-  let currentVersion = null;
-  let feedUrl = DEFAULT_FEED_URL;
-  let channel = DEFAULT_CHANNEL;
-  let updaterCacheDirName = "@deepseek-aidsh-desktop-updater";
+const infoPlistVersionCache = new Map();
 
-  const infoPlistPath = path.join(appPath, "Contents", "Info.plist");
-  if (fs.existsSync(infoPlistPath)) {
+function extractShortVersionFromPlistText(text) {
+  const m = String(text ?? "").match(/<key>CFBundleShortVersionString<\/key>\s*<string>([^<]+)<\/string>/);
+  return m && m[1] ? m[1].trim() : null;
+}
+
+function readInfoPlistVersionCached(infoPlistPath, { execFileSyncFn = null, allowSubprocess = true } = {}) {
+  if (!infoPlistPath || typeof infoPlistPath !== "string") return null;
+  let st = null;
+  try {
+    st = fs.statSync(infoPlistPath);
+  } catch {
+    infoPlistVersionCache.delete(infoPlistPath);
+    return null;
+  }
+
+  const hasCustomExec = typeof execFileSyncFn === "function";
+  if (!hasCustomExec) {
+    const cached = infoPlistVersionCache.get(infoPlistPath);
+    if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+      return cached.version;
+    }
+  }
+
+  if (hasCustomExec && allowSubprocess) {
+    try {
+      const out = execFileSyncFn("defaults", ["read", infoPlistPath, "CFBundleShortVersionString"], {
+        encoding: "utf8",
+        timeout: 3000
+      });
+      const trimmed = String(out ?? "").trim();
+      if (trimmed) return trimmed;
+    } catch {
+      // Fall back to direct XML parsing when injected runner fails
+    }
+  }
+
+  try {
+    const xml = fs.readFileSync(infoPlistPath, "utf8");
+    const parsed = extractShortVersionFromPlistText(xml);
+    if (parsed) {
+      if (!hasCustomExec) {
+        infoPlistVersionCache.set(infoPlistPath, { mtimeMs: st.mtimeMs, size: st.size, version: parsed });
+      }
+      return parsed;
+    }
+  } catch {
+    // Fall through to defaults subprocess for unreadable/binary plists
+  }
+
+  if (allowSubprocess && !hasCustomExec) {
     try {
       const out = execFileSync("defaults", ["read", infoPlistPath, "CFBundleShortVersionString"], {
         encoding: "utf8",
         timeout: 3000
       });
       const trimmed = String(out ?? "").trim();
-      if (trimmed) currentVersion = trimmed;
+      if (trimmed) {
+        infoPlistVersionCache.set(infoPlistPath, { mtimeMs: st.mtimeMs, size: st.size, version: trimmed });
+        return trimmed;
+      }
     } catch {
-      currentVersion = readCurrentVersionNoSubprocess(appPath);
+      return null;
     }
   }
+  return null;
+}
+
+export function clearInfoPlistVersionCache() {
+  infoPlistVersionCache.clear();
+}
+
+export function readInstalledAppInfo(appPath = DEFAULT_APP_PATH, { execFileSyncFn = null } = {}) {
+  let currentVersion = null;
+  let feedUrl = DEFAULT_FEED_URL;
+  let channel = DEFAULT_CHANNEL;
+  let updaterCacheDirName = "@deepseek-aidsh-desktop-updater";
+
+  const infoPlistPath = path.join(appPath, "Contents", "Info.plist");
+  currentVersion = readInfoPlistVersionCached(infoPlistPath, { execFileSyncFn, allowSubprocess: true });
 
   const updateYmlPath = path.join(appPath, "Contents", "Resources", "app-update.yml");
   if (fs.existsSync(updateYmlPath)) {
@@ -884,13 +946,7 @@ function getProcessBootId() {
 function readCurrentVersionNoSubprocess(appPath = DEFAULT_APP_PATH) {
   if (!appPath || typeof appPath !== "string") return null;
   const infoPlistPath = path.join(appPath, "Contents", "Info.plist");
-  try {
-    const xml = fs.readFileSync(infoPlistPath, "utf8");
-    const m = xml.match(/<key>CFBundleShortVersionString<\/key>\s*<string>([^<]+)<\/string>/);
-    return m ? m[1].trim() : null;
-  } catch {
-    return null;
-  }
+  return readInfoPlistVersionCached(infoPlistPath, { allowSubprocess: false });
 }
 
 export function createHostOpsController({

@@ -16,6 +16,9 @@ import {
   checkDshConnectionRejection,
   guardDshRouteHandler,
   isAllowedOrigin,
+  isTestRuntimeEnv,
+  createDefaultRuntimeLogger,
+  createLeadingCooldownThrottle,
   encodeEffortModelId,
   decodeEffortModelId,
   formatEffortLabel,
@@ -5054,6 +5057,399 @@ test("client.js 沙箱回归：防自家 WebGeminiComposerPill 误导 + modelDir
   appCleanup();
   assert.equal(storeUnsubCount, 1, "modelDirectories 订阅必须在卸载时释放");
   assert.equal(slotDisposeSpy.count, 9, "插槽总数必须保持恰好 9 个");
+});
+
+test("client.js 异步配额返回后延迟挂载 MutationObserver 并始终读取最新 propsRef", async () => {
+  const clientCode = fs.readFileSync(new URL("./client.js", import.meta.url), "utf8");
+  const comps = {};
+  const timers = new Map();
+  let nextTimerId = 1;
+  let currentHooksTarget = null;
+  let observerInstances = [];
+  let resolveFetch = null;
+
+  class MockMutationObserver {
+    constructor(cb) {
+      this.cb = cb;
+      this.observed = [];
+      this.disconnected = false;
+      observerInstances.push(this);
+    }
+    observe(target, opts) { this.observed.push({ target, opts }); }
+    disconnect() { this.disconnected = true; }
+    trigger() { this.cb(); }
+  }
+
+  const reactProxy = {
+    Fragment: "Fragment",
+    createElement: (type, props, ...children) => ({ type, props: props || {}, children }),
+    useState: (...args) => currentHooksTarget.useState(...args),
+    useRef: (...args) => currentHooksTarget.useRef(...args),
+    useCallback: (...args) => currentHooksTarget.useCallback(...args),
+    useEffect: (...args) => currentHooksTarget.useEffect(...args)
+  };
+
+  function createHooksRuntime() {
+    const states = [];
+    const refs = [];
+    const callbacks = [];
+    const effects = [];
+    let si = 0; let ri = 0; let ci = 0; let ei = 0;
+    let currentComp = null; let currentProps = null;
+    const impl = {
+      useState(init) {
+        const i = si++;
+        if (!(i in states)) states[i] = typeof init === "function" ? init() : init;
+        return [states[i], (v) => { states[i] = typeof v === "function" ? v(states[i]) : v; }];
+      },
+      useRef(init) {
+        const i = ri++;
+        if (!(i in refs)) refs[i] = { current: init };
+        return refs[i];
+      },
+      useCallback(fn, deps) {
+        const i = ci++;
+        const p = callbacks[i];
+        if (!p || !deps || !p.deps || deps.some((d, k) => d !== p.deps[k])) callbacks[i] = { fn, deps };
+        return callbacks[i].fn;
+      },
+      useEffect(fn, deps) {
+        const i = ei++;
+        const p = effects[i];
+        if (!p || !deps || !p.deps || deps.some((d, k) => d !== p.deps[k])) effects[i] = { fn, deps, cleanup: p?.cleanup, needsRun: true };
+      }
+    };
+    const attachRefsFromTree = (node) => {
+      if (!node || typeof node !== "object") return;
+      if (node.props && node.props.ref && typeof node.props.ref === "object") {
+        node.props.ref.current = fakeBtnEl;
+      }
+      if (Array.isArray(node.children)) node.children.forEach(attachRefsFromTree);
+    };
+    return {
+      render(comp, props) {
+        currentHooksTarget = impl;
+        currentComp = comp;
+        currentProps = props;
+        si = 0; ri = 0; ci = 0; ei = 0;
+        const tree = currentComp(currentProps);
+        if (tree) attachRefsFromTree(tree);
+        for (const e of effects) {
+          if (e && e.needsRun) {
+            e.needsRun = false;
+            if (typeof e.cleanup === "function") e.cleanup();
+            e.cleanup = e.fn();
+          }
+        }
+        return tree;
+      },
+      rerender(nextProps = currentProps) { return this.render(currentComp, nextProps); },
+      unmount() {
+        for (const e of effects) {
+          if (e && typeof e.cleanup === "function") { e.cleanup(); e.cleanup = null; }
+        }
+      }
+    };
+  }
+
+  const fakeScope = { tagName: "FORM", querySelectorAll: () => [], getAttribute: () => null };
+  const fakeBtnEl = {
+    closest: (sel) => (sel.includes("form") ? fakeScope : null),
+    parentElement: fakeScope
+  };
+
+  const sandbox = {
+    console,
+    AbortController,
+    URLSearchParams,
+    MutationObserver: MockMutationObserver,
+    CustomEvent: class CustomEvent { constructor(t, i = {}) { this.type = t; this.detail = i.detail; } },
+    setInterval: (fn, ms) => { const id = nextTimerId++; timers.set(id, { fn, ms }); return id; },
+    clearInterval: (id) => { timers.delete(id); },
+    setTimeout: (fn, ms) => { const id = nextTimerId++; timers.set(id, { fn, ms }); return id; },
+    clearTimeout: (id) => { timers.delete(id); },
+    document: {
+      hidden: false,
+      visibilityState: "visible",
+      head: { appendChild() {} },
+      body: {},
+      getElementById() { return null; },
+      createElement() { return { id: "", textContent: "", remove() {} }; },
+      addEventListener() {},
+      removeEventListener() {}
+    },
+    fetch: () => new Promise((resolve) => { resolveFetch = resolve; }),
+    window: {
+      location: { pathname: "/sess-observer", search: "", hash: "" },
+      innerWidth: 1200,
+      innerHeight: 800,
+      setInterval: (fn, ms) => { const id = nextTimerId++; timers.set(id, { fn, ms }); return id; },
+      clearInterval: (id) => { timers.delete(id); },
+      setTimeout: (fn, ms) => { const id = nextTimerId++; timers.set(id, { fn, ms }); return id; },
+      clearTimeout: (id) => { timers.delete(id); },
+      addEventListener() {},
+      removeEventListener() {},
+      dispatchEvent() {},
+      __ModuleLoader__: {
+        load({ factory }) {
+          sandbox.__loadedMod = factory((id) => {
+            if (id === "react") return reactProxy;
+            if (id === "react-dom") return { createPortal: (n) => n };
+            throw new Error(`unexpected require: ${id}`);
+          });
+        }
+      }
+    }
+  };
+
+  vm.runInNewContext(clientCode, sandbox, { filename: "client.js" });
+  let appCleanup = null;
+  sandbox.__loadedMod.apply({
+    slots: {
+      inject(_name, fn) { return fn(); },
+      register(meta, comp) {
+        comps[meta.id] = comp;
+        return { dispose() {} };
+      }
+    },
+    effect(fn) { appCleanup = fn(); }
+  });
+
+  const rt = createHooksRuntime();
+  // 首帧配额未返回：组件返回 null，btnRef 尚未挂载，MutationObserver 不应启动
+  const firstTree = rt.render(comps["dge-quota-ring-badge"], {
+    sessionId: "sess-observer",
+    provider: "antigravity",
+    model: "gemini-4-neon"
+  });
+  assert.equal(firstTree, null);
+  assert.equal(observerInstances.length, 0);
+
+  // 异步配额返回后，组件渲染出按钮并触发 badgeMounted 从 false -> true
+  resolveFetch({
+    ok: true,
+    status: 200,
+    json: async () => ({
+      ok: true,
+      available: true,
+      sessionId: "sess-observer",
+      activeFamily: "google",
+      active: { key: "google", poolKey: "agy-google", provider: "antigravity", label: "Google", fiveHour: 80, weekly: 55 },
+      primary: { key: "google", poolKey: "agy-google", provider: "antigravity", label: "Google", fiveHour: 80, weekly: 55 },
+      families: [
+        { key: "google", poolKey: "agy-google", provider: "antigravity", label: "Google", source: "agy", fiveHour: 80, weekly: 55 },
+        { key: "openai", poolKey: "codex", provider: "codex", label: "Codex", source: "omni", fiveHour: null, weekly: 33 }
+      ]
+    })
+  });
+  await new Promise((r) => setTimeout(r, 0));
+
+  const mountedTree = rt.rerender({
+    sessionId: "sess-observer",
+    provider: "antigravity",
+    model: "gemini-4-neon"
+  });
+  assert.ok(mountedTree, "配额返回后徽章按钮必须挂载");
+  assert.equal(observerInstances.length, 1, "badgeMounted 翻转为 true 后必须激活 MutationObserver");
+  assert.equal(observerInstances[0].observed[0]?.target, fakeScope);
+
+  // 更新 props.session.provider 后（保持 props.session.model / props.model 引用不变），仅通过 MutationObserver 读取最新 propsRef.current
+  const stableModelObj = { id: "gemini-4-neon", provider: "antigravity" };
+  rt.rerender({
+    sessionId: "sess-observer",
+    model: stableModelObj
+  });
+  const nextProps = {
+    sessionId: "sess-observer",
+    model: stableModelObj,
+    provider: "codex"
+  };
+  // 模拟 DOM 变化并只更新 propsRef.current：在 rerender 更新 propsRef 后再触发 observer
+  nextProps.model = { id: "gpt-6.3-astra", provider: "codex" };
+  rt.rerender(nextProps);
+  observerInstances[0].trigger();
+  for (const [id, t] of [...timers.entries()]) {
+    if (t.ms === 120) {
+      timers.delete(id);
+      t.fn();
+    }
+  }
+  const updatedTree = rt.rerender(nextProps);
+  assert.equal(updatedTree.children[0].props["data-dge-quota-family"], "codex");
+  assert.equal(updatedTree.children[0].children[1].children[0], "33%");
+
+  // 触发一次未执行的防抖定时器后卸载，确认 disconnect 与 clearTimeout 同时发生
+  observerInstances[0].trigger();
+  const pendingDebounceBeforeUnmount = [...timers.values()].filter((t) => t.ms === 120).length;
+  assert.equal(pendingDebounceBeforeUnmount, 1);
+
+  rt.unmount();
+  assert.equal(observerInstances[0].disconnected, true, "卸载时必须 disconnect MutationObserver");
+  assert.equal([...timers.values()].filter((t) => t.ms === 120).length, 0, "卸载时必须清理防抖定时器");
+  appCleanup();
+});
+
+test("readGeminiAppVersion 按 mtimeMs 缓存免子进程读取，变更失效并保留二进制 plist 回退兼容", async () => {
+  const { readGeminiAppVersion, clearGeminiAppVersionCache } = await import("./gemini-desktop-driver.js");
+  clearGeminiAppVersionCache();
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-gemini-plist-"));
+  const plistPath = path.join(tmpDir, "Info.plist");
+  const writePlist = (ver, mtimeMs) => {
+    fs.writeFileSync(
+      plistPath,
+      `<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>CFBundleShortVersionString</key><string>${ver}</string>
+</dict></plist>`,
+      "utf8"
+    );
+    const t = new Date(mtimeMs);
+    fs.utimesSync(plistPath, t, t);
+  };
+
+  try {
+    writePlist("1.2.3", 1_700_000_000_000);
+    assert.equal(readGeminiAppVersion({ plistPath }), "1.2.3");
+
+    // 保持 mtimeMs 与字节长度不变，应命中缓存返回旧值
+    writePlist("1.2.9", 1_700_000_000_000);
+    assert.equal(readGeminiAppVersion({ plistPath }), "1.2.3");
+
+    // mtimeMs 变更后重新读取
+    writePlist("1.3.0", 1_700_000_010_000);
+    assert.equal(readGeminiAppVersion({ plistPath }), "1.3.0");
+
+    // 非 XML 二进制占位时走自定义 execSyncFn 回退
+    fs.writeFileSync(plistPath, "bplist00binarystub", "utf8");
+    let plutilCalls = 0;
+    const fromPlutil = readGeminiAppVersion({
+      plistPath,
+      execSyncFn: () => {
+        plutilCalls += 1;
+        return "2.0.1\n";
+      }
+    });
+    assert.equal(plutilCalls, 1);
+    assert.equal(fromPlutil, "2.0.1");
+  } finally {
+    clearGeminiAppVersionCache();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("测试运行态默认日志零写入仓库 runtime.log，且启动日志瘦身", () => {
+  assert.equal(isTestRuntimeEnv({}, ["--test"]), true);
+  assert.equal(isTestRuntimeEnv({ NODE_ENV: "test" }, []), true);
+  assert.equal(isTestRuntimeEnv({ NODE_TEST_CONTEXT: "child-v8" }, []), true);
+  assert.equal(isTestRuntimeEnv({ NODE_ENV: "production" }, []), false);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-test-log-"));
+  try {
+    const repoLikeLog = path.join(tmpDir, "runtime.log");
+    const noopLogger = createDefaultRuntimeLogger({
+      logPath: repoLikeLog,
+      env: {},
+      execArgv: ["--test"]
+    });
+    assert.equal(noopLogger.disabled, true);
+    noopLogger("should not write", { a: 1 });
+    assert.equal(fs.existsSync(repoLikeLog), false);
+
+    const explicitLog = path.join(tmpDir, "explicit.log");
+    const activeLogger = createDefaultRuntimeLogger({
+      logPath: repoLikeLog,
+      env: { DSH_GO_EFFORT_LOG_PATH: explicitLog },
+      execArgv: ["--test"]
+    });
+    activeLogger("hello test");
+    assert.equal(fs.existsSync(explicitLog), true);
+    assert.match(fs.readFileSync(explicitLog, "utf8"), /hello test/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  // 验证 apply started 日志瘦身为数量 + 布尔能力位，不再刷 llmMethods 数组
+  const indexSrc = fs.readFileSync(new URL("./index.js", import.meta.url), "utf8");
+  assert.match(indexSrc, /llmMethodCount:\s*llmKeys\.length/);
+  assert.match(indexSrc, /llmCapabilities:\s*\{/);
+  assert.doesNotMatch(indexSrc, /llmMethods:\s*\[\.\.\.new Set/);
+});
+
+test("createLeadingCooldownThrottle 实现 leading + 冷却合并节流并在 cancel 后彻底停止", async () => {
+  let calls = 0;
+  const throttled = createLeadingCooldownThrottle(() => {
+    calls += 1;
+  }, 60);
+
+  // 首次触发立即执行（leading）
+  throttled();
+  assert.equal(calls, 1);
+  assert.equal(throttled.isCooling(), true);
+
+  // 冷却期内连续触发多次，只合并成一次尾随刷新
+  throttled();
+  throttled();
+  throttled();
+  assert.equal(calls, 1);
+
+  await new Promise((r) => setTimeout(r, 85));
+  assert.equal(calls, 2);
+
+  // cancel 后立即清除冷却并阻止后续执行
+  throttled();
+  throttled.cancel();
+  assert.equal(throttled.isCooling(), false);
+  await new Promise((r) => setTimeout(r, 85));
+  assert.equal(calls, 2);
+});
+
+test("apply 注册的流式钩子与定时器在 dispose 时完整卸载且不再响应", async () => {
+  const registrations = [];
+  let cleanup = null;
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-dispose-"));
+  const fakePoolPath = path.join(tmpDir, "pool.json");
+  fs.writeFileSync(fakePoolPath, JSON.stringify({ accounts: [] }), "utf8");
+
+  const ctx = {
+    llm: {
+      registerAdapter: () => () => {},
+      listModels: async () => [],
+      listProviders: () => [],
+      resolveModelInfo: async () => null
+    },
+    commands: { register: () => () => {} },
+    on(eventName, handler) {
+      const rec = { eventName, handler, disposed: false };
+      registrations.push(rec);
+      return () => { rec.disposed = true; };
+    },
+    effect(fn) {
+      cleanup = fn();
+    }
+  };
+
+  try {
+    apply(ctx, {
+      enabled: true,
+      registerDirectProvider: false,
+      showQuotaInGroupName: true,
+      agyPoolPath: fakePoolPath,
+      resumeQueuePath: null
+    });
+    const preStepRegs = registrations.filter((r) => r.eventName === "agent/pre-step");
+    const streamRegs = registrations.filter((r) => r.eventName === "llm/stream");
+    assert.ok(preStepRegs.length >= 2);
+    assert.ok(streamRegs.length >= 2);
+    assert.equal(typeof cleanup, "function");
+
+    cleanup();
+    // 幂等重复调用 dispose 不抛错
+    cleanup();
+    assert.ok(registrations.every((r) => r.disposed), "所有注册的事件钩子在 dispose 后必须全部释放");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
 
 

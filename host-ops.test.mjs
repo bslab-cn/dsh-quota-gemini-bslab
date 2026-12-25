@@ -12,7 +12,9 @@ import {
   buildDetachedRestartScript,
   createHostOpsController,
   isShutdownInterruptEvent,
-  consumeRestartResumeCheckpoint
+  consumeRestartResumeCheckpoint,
+  readInstalledAppInfo,
+  clearInfoPlistVersionCache
 } from "./host-ops.js";
 
 test("compareVersions handles rc and stable versions accurately", () => {
@@ -1179,4 +1181,62 @@ test("lan-transfer isBlockedSensitivePath 拦截 Windows 反斜杠与 POSIX 敏�
   // 正常普通文件放行
   assert.equal(isBlockedSensitivePath("C:\\Users\\alice\\Documents\\report.pdf"), false);
   assert.equal(isBlockedSensitivePath("/Users/alice/Documents/report.pdf"), false);
+});
+
+test("readInstalledAppInfo 正则直读并按 mtimeMs 缓存，避免子进程阻塞，支持自定义 execFileSyncFn 回退", () => {
+  clearInfoPlistVersionCache();
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-plist-cache-"));
+  const fakeApp = path.join(tmpDir, "DeepSeek Harness.app");
+  const plistPath = path.join(fakeApp, "Contents", "Info.plist");
+  fs.mkdirSync(path.dirname(plistPath), { recursive: true });
+  const writePlist = (ver, mtimeMs) => {
+    fs.writeFileSync(
+      plistPath,
+      `<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>CFBundleShortVersionString</key><string>${ver}</string>
+</dict></plist>`,
+      "utf8"
+    );
+    const t = new Date(mtimeMs);
+    fs.utimesSync(plistPath, t, t);
+  };
+
+  try {
+    writePlist("0.3.1-rc.1", 1_700_000_000_000);
+    const first = readInstalledAppInfo(fakeApp);
+    assert.equal(first.currentVersion, "0.3.1-rc.1");
+
+    // 命中 mtimeMs+size 缓存：即使改写文件内容但保持 mtimeMs 与字节长度一致，也应直接返回缓存值（零重读、零子进程）
+    writePlist("0.3.1-rc.9", 1_700_000_000_000);
+    const cached = readInstalledAppInfo(fakeApp);
+    assert.equal(cached.currentVersion, "0.3.1-rc.1");
+
+    // mtimeMs 变化后缓存失效，重新读取新版本
+    writePlist("0.3.2-rc.1", 1_700_000_005_000);
+    const refreshed = readInstalledAppInfo(fakeApp);
+    assert.equal(refreshed.currentVersion, "0.3.2-rc.1");
+
+    // 显式注入自定义 execFileSyncFn 时保留注入兼容
+    let execCalls = 0;
+    const injected = readInstalledAppInfo(fakeApp, {
+      execFileSyncFn: () => {
+        execCalls += 1;
+        return "0.9.9-mock\n";
+      }
+    });
+    assert.equal(execCalls, 1);
+    assert.equal(injected.currentVersion, "0.9.9-mock");
+
+    // 注入函数抛错时仍能回退正则直读
+    const fallback = readInstalledAppInfo(fakeApp, {
+      execFileSyncFn: () => {
+        throw new Error("defaults unavailable");
+      }
+    });
+    assert.equal(fallback.currentVersion, "0.3.2-rc.1");
+  } finally {
+    clearInfoPlistVersionCache();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

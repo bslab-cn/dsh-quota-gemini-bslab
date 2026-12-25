@@ -1987,6 +1987,13 @@ div:has(> [data-dge-hidden-command]) {
         const modelSelRef = useRef(modelSel);
         modelSelRef.current = modelSel;
         const dirSelRef = useRef(null);
+        const propsRef = useRef(props);
+        propsRef.current = props;
+
+        const { active, untracked } = pickClientActiveSelection(data, modelSel);
+        const hasActive5h = typeof active?.fiveHour === "number" && Number.isFinite(active.fiveHour);
+        const hasActiveWk = typeof active?.weekly === "number" && Number.isFinite(active.weekly);
+        const badgeMounted = Boolean(data?.available && (untracked || !active || hasActive5h || hasActiveWk || active?.note));
 
         const applySelection = useCallback((next) => {
           if (!selectionsEqual(next, modelSelRef.current)) {
@@ -2075,7 +2082,7 @@ div:has(> [data-dge-hidden-command]) {
             const initialSel = readSelectionFromModelDirectory(store);
             dirSelRef.current = initialSel;
             if (initialSel) applySelection(initialSel);
-            else applySelection(detectComposerModelSelection(props, btnRef.current));
+            else applySelection(detectComposerModelSelection(propsRef.current, btnRef.current));
             if (typeof store.subscribe === "function") {
               try {
                 const unsub = store.subscribe(syncFromStore);
@@ -2085,7 +2092,7 @@ div:has(> [data-dge-hidden-command]) {
             return true;
           };
           if (!bindStore()) {
-            applySelection(detectComposerModelSelection(props, btnRef.current));
+            applySelection(detectComposerModelSelection(propsRef.current, btnRef.current));
             if (typeof subscribeReady === "function") {
               offReady = subscribeReady(() => {
                 if (mountedRef.current) bindStore();
@@ -2100,18 +2107,18 @@ div:has(> [data-dge-hidden-command]) {
 
         useEffect(() => {
           if (dirSelRef.current) return;
-          const next = detectComposerModelSelection(props, btnRef.current);
+          const next = detectComposerModelSelection(propsRef.current, btnRef.current);
           if (next) applySelection(next);
         }, [props?.model, props?.provider, props?.selectedModel, props?.session?.model, applySelection]);
 
         useEffect(() => {
-          if (typeof MutationObserver !== "function" || !btnRef.current) return;
+          if (!badgeMounted || typeof MutationObserver !== "function" || !btnRef.current) return;
           const scope = findComposerDomScope(btnRef.current);
           if (!scope) return;
           let debounceTimer = null;
           const syncSelectionFromDom = () => {
             if (!mountedRef.current || dirSelRef.current) return;
-            const next = detectComposerModelSelection(props, btnRef.current);
+            const next = detectComposerModelSelection(propsRef.current, btnRef.current);
             if (next) applySelection(next);
           };
           syncSelectionFromDom();
@@ -2132,7 +2139,7 @@ div:has(> [data-dge-hidden-command]) {
             if (debounceTimer) window.clearTimeout(debounceTimer);
             try { observer.disconnect(); } catch {}
           };
-        }, [sessionId, applySelection]);
+        }, [sessionId, badgeMounted, applySelection]);
 
         useEffect(() => {
           mountedRef.current = true;
@@ -2189,7 +2196,6 @@ div:has(> [data-dge-hidden-command]) {
           };
         }, [fetchQuota, sessionId]);
 
-        const { active, untracked } = pickClientActiveSelection(data, modelSel);
         if (!data?.available) return null;
 
         const displayModelLabel = modelSel?.modelName || modelSel?.model || data?.activeModel || modelSel?.provider || data?.activeProvider || "当前模型";
@@ -2230,8 +2236,8 @@ div:has(> [data-dge-hidden-command]) {
           );
         }
 
-        const has5h = typeof active.fiveHour === "number" && Number.isFinite(active.fiveHour);
-        const hasWk = typeof active.weekly === "number" && Number.isFinite(active.weekly);
+        const has5h = hasActive5h;
+        const hasWk = hasActiveWk;
         const statusOnly = !has5h && !hasWk;
         if (statusOnly && !active.note) return null;
 

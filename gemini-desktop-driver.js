@@ -242,18 +242,47 @@ export function summarizeReplyZoneRoles(els, afterIdx = -1) {
   return out.join(", ") || "(empty)";
 }
 
-/** 读取本机 Gemini.app 版本号（Info.plist），零外部依赖。 */
+const geminiAppVersionCache = new Map();
+
+/** 清理 Gemini.app 版本号缓存（供单测或强制重读使用）。 */
+export function clearGeminiAppVersionCache() {
+  geminiAppVersionCache.clear();
+}
+
+/** 读取本机 Gemini.app 版本号（Info.plist），按文件 mtimeMs 缓存，零外部依赖。 */
 export function readGeminiAppVersion({ plistPath = DEFAULT_GEMINI_APP_PLIST, execSyncFn = execFileSync } = {}) {
+  const hasCustomExec = execSyncFn !== execFileSync;
+  let st = null;
   try {
-    if (!fs.existsSync(plistPath)) return "";
+    st = fs.statSync(plistPath);
+  } catch {
+    geminiAppVersionCache.delete(plistPath);
+    return "";
+  }
+  if (!hasCustomExec) {
+    const cached = geminiAppVersionCache.get(plistPath);
+    if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+      return cached.version;
+    }
+  }
+  try {
     const raw = fs.readFileSync(plistPath, "utf8");
     const m = raw.match(/<key>CFBundleShortVersionString<\/key>\s*<string>([^<]+)<\/string>/);
-    if (m && m[1]) return m[1].trim();
+    if (m && m[1]) {
+      const version = m[1].trim();
+      if (!hasCustomExec) {
+        geminiAppVersionCache.set(plistPath, { mtimeMs: st.mtimeMs, size: st.size, version });
+      }
+      return version;
+    }
   } catch {
     // Fall through to plutil for binary plists
   }
   try {
     const out = String(execSyncFn("plutil", ["-extract", "CFBundleShortVersionString", "raw", "--", plistPath], { encoding: "utf8", timeout: 3_000 }) || "").trim();
+    if (out && !hasCustomExec) {
+      geminiAppVersionCache.set(plistPath, { mtimeMs: st.mtimeMs, size: st.size, version: out });
+    }
     return out;
   } catch {
     return "";
@@ -1284,6 +1313,21 @@ export async function* runGeminiDesktop({
           : "🚀 已在桌面端 Gemini.app 后台提交，等待回答…\n"
       };
 
+      // 异步执行剪贴板读写命令，避免阻塞 Node 主线程
+      const execClipboardAsync = (cmd, args, { input = null, timeout = 3_000 } = {}) =>
+        new Promise((resolve, reject) => {
+          const child = execFile(cmd, args, { encoding: "utf8", timeout }, (err, stdout) => {
+            if (err) reject(err);
+            else resolve(String(stdout ?? ""));
+          });
+          if (input !== null && child?.stdin) {
+            try {
+              child.stdin.on("error", () => {});
+              child.stdin.end(String(input), "utf8");
+            } catch {}
+          }
+        });
+
       // 第三层抗改版兜底：后台点一次「Copy response / 复制回答」按钮无损抓取官方原生 Markdown，并瞬时备份/还原用户原剪贴板
       const tryCopyResponseFallback = async (curState, lastHeadIdx) => {
         if (platform !== "darwin") return "";
@@ -1291,14 +1335,14 @@ export async function* runGeminiDesktop({
         if (!copyBtn) return "";
         let savedClipboard = null;
         try {
-          savedClipboard = execFileSync("pbpaste", [], { encoding: "utf8", timeout: 3_000 });
+          savedClipboard = await execClipboardAsync("pbpaste", [], { timeout: 3_000 });
         } catch {
           savedClipboard = null;
         }
         try {
           await press(curState, copyBtn);
           await sleep(400, signal);
-          const copied = String(execFileSync("pbpaste", [], { encoding: "utf8", timeout: 3_000 }) || "").trim();
+          const copied = String(await execClipboardAsync("pbpaste", [], { timeout: 3_000 }) || "").trim();
           if (copied && copied !== String(savedClipboard ?? "").trim() && !DISCLAIMER_RE.test(copied)) {
             return cleanDesktopBody(copied);
           }
@@ -1308,7 +1352,7 @@ export async function* runGeminiDesktop({
         } finally {
           if (savedClipboard !== null) {
             try {
-              execFileSync("pbcopy", [], { input: savedClipboard, encoding: "utf8", timeout: 3_000 });
+              await execClipboardAsync("pbcopy", [], { input: savedClipboard, timeout: 3_000 });
             } catch {
               /* 还原尽力而为 */
             }
