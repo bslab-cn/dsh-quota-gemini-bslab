@@ -1,4 +1,4 @@
-# BSLab · DSH Quota & Free Gemini Hub (`dsh-quota-gemini-bslab` v0.13.4)
+# BSLab · DSH Quota & Free Gemini Hub (`dsh-quota-gemini-bslab` v0.13.5)
 
 > **简体中文** | [English](./README.en.md) | 官网：[bslab.cn](https://bslab.cn)
 >
@@ -136,6 +136,10 @@ npm test
 ---
 
 ## 更新日志
+
+### v0.13.5
+- 修复异步配额首次返回挂载徽章后输入框模型切换 `MutationObserver` 未重新绑定的问题，并通过 `propsRef` 消除陈旧闭包。
+- 为 `Info.plist` 版本读取引入 `mtime` 内存缓存并将剪贴板辅助调用全面异步化，消除主线程子进程阻塞；流式刷新升级为冷却合并节流。
 
 ### v0.13.4
 - 底栏双环余量徽章接入 DSH 原生 `modelDirectories` 响应式目录与 `[data-provider-id][data-model-id]` 精准兜底，排除自家「网页池」按钮误判，切换模型后即时联动更新。

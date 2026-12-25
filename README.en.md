@@ -1,4 +1,4 @@
-# BSLab · DSH Quota & Free Gemini Hub (`dsh-quota-gemini-bslab` v0.13.4)
+# BSLab · DSH Quota & Free Gemini Hub (`dsh-quota-gemini-bslab` v0.13.5)
 
 > [简体中文](./README.md) | **English** | Website: [bslab.cn](https://bslab.cn)
 >
@@ -48,6 +48,10 @@ npm test
 ```
 
 ## Changelog
+
+### v0.13.5
+- Fixed delayed `MutationObserver` attachment after async quota hydration and eliminated stale `props` closures via `propsRef`.
+- Cached `Info.plist` version reads by `mtime`, converted clipboard fallbacks to async execution, and throttled global stream refresh hooks with clean unload disposal.
 
 ### v0.13.4
 - Connected the desktop dual-ring quota badge to DSH native `modelDirectories` with `[data-provider-id][data-model-id]` DOM fallback, eliminating false matches from the adjacent Web Gemini pill so quota updates immediately when switching models.
